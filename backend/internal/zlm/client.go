@@ -1,0 +1,103 @@
+package zlm
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+type Client struct {
+	baseURL string
+	secret  string
+	http    *http.Client
+}
+
+func New(apiURL, secret string) *Client {
+	return &Client{
+		baseURL: strings.TrimRight(apiURL, "/"), secret: secret,
+		http: &http.Client{Timeout: 10 * time.Second},
+	}
+}
+
+func (c *Client) call(path string, params map[string]string) (map[string]interface{}, error) {
+	u, _ := url.Parse(c.baseURL + path)
+	q := u.Query()
+	if c.secret != "" { q.Set("secret", c.secret) }
+	for k, v := range params { q.Set(k, v) }
+	u.RawQuery = q.Encode()
+	resp, err := c.http.Get(u.String())
+	if err != nil { return nil, err }
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil { return nil, err }
+	var out map[string]interface{}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("invalid zlm response: %s", string(body))
+	}
+	if code, ok := out["code"].(float64); ok && code != 0 {
+		return nil, fmt.Errorf("zlm error %v: %v", code, out["msg"])
+	}
+	return out, nil
+}
+
+// GetMediaList 获取流列表
+func (c *Client) GetMediaList() ([]map[string]interface{}, error) {
+	r, err := c.call("/index/api/getMediaList", nil)
+	if err != nil { return nil, err }
+	data, _ := r["data"].([]interface{})
+	out := make([]map[string]interface{}, 0, len(data))
+	for _, item := range data {
+		if m, ok := item.(map[string]interface{}); ok { out = append(out, m) }
+	}
+	return out, nil
+}
+
+// AddStreamProxy 添加拉流代理
+func (c *Client) AddStreamProxy(app, stream, originURL string) (interface{}, error) {
+	r, err := c.call("/index/api/addStreamProxy", map[string]string{
+		"app": app, "stream": stream, "url": originURL, "enable": "1",
+	})
+	return r["data"], err
+}
+
+// DelStreamProxy 删除拉流代理
+func (c *Client) DelStreamProxy(key string) error {
+	_, err := c.call("/index/api/delStreamProxy", map[string]string{"key": key})
+	return err
+}
+
+// GetSnap 截图（保存到 ZLM 服务器本地，返回路径）
+func (c *Client) GetSnap(app, stream string) (string, error) {
+	r, err := c.call("/index/api/getSnap", map[string]string{
+		"app": app, "stream": stream, "timeout_sec": "10",
+	})
+	if err != nil { return "", err }
+	path, _ := r["data"].(string)
+	return path, nil
+}
+
+// StartRecord / StopRecord 录制控制（MP4 录制）
+func (c *Client) StartRecord(app, stream, filePath string) error {
+	params := map[string]string{"app": app, "stream": stream, "type": "1"}
+	if filePath != "" { params["file_path"] = filePath }
+	_, err := c.call("/index/api/startRecord", params)
+	return err
+}
+func (c *Client) StopRecord(app, stream string) error {
+	_, err := c.call("/index/api/stopRecord", map[string]string{"app": app, "stream": stream, "type": "1"})
+	return err
+}
+
+// PlayURL 生成播放地址
+func (c *Client) PlayURL(app, stream, schema string) string {
+	switch schema {
+	case "hls": return fmt.Sprintf("%s/%s/%s.m3u8", c.baseURL, app, stream)
+	case "flv": return fmt.Sprintf("%s/%s/%s.flv", c.baseURL, app, stream)
+	case "rtc": return fmt.Sprintf("%s/index/api/webrtc?app=%s&stream=%s&type=play", c.baseURL, app, stream)
+	default: return fmt.Sprintf("%s/%s/%s.flv", c.baseURL, app, stream)
+	}
+}

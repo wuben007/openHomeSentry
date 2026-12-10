@@ -1,0 +1,7 @@
+.env
+data/
+*.log
+.git/
+migrations/
+scripts/*.sh
+README*

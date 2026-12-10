@@ -1,0 +1,57 @@
+# 内网实例（全功能：ZLM 接入 + AI 分析 + 录制 + 告警）
+# 外部 PostgreSQL / Redis / 联通云盘通过 backend/.env 配置连接
+#
+# 用法：
+#   使用远程镜像:  docker compose -f docker-compose.internal.yml up -d
+#   使用本地构建:  docker compose -f docker-compose.internal.yml up -d --build
+# 镜像命名空间通过 IMAGE_NS 覆盖（默认 wuben007）
+
+services:
+  vms-api:
+    image: ${IMAGE_NS:-wuben007}/openhomesentry-backend:latest
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: ohs-api-internal
+    env_file: ../backend/.env
+    environment:
+      INSTANCE_ID: internal-01
+      INSTANCE_ZONE: internal
+      SERVER_ADDR: :8080
+      AI_ENABLED: "true"
+      AI_WORKER_URL: http://vms-ai:8000
+    ports:
+      - "8080:8080"
+      - "8081:8081"
+    volumes:
+      - ./data/cache:/app/data/cache
+    depends_on:
+      - vms-ai
+    restart: unless-stopped
+
+  vms-ai:
+    image: ${IMAGE_NS:-wuben007}/openhomesentry-ai:latest
+    build:
+      context: ../ai
+      dockerfile: Dockerfile
+    container_name: ohs-ai-worker
+    environment:
+      MODEL_DIR: /app/models
+      DETECTION_CONF: "0.5"
+    ports:
+      - "8000:8000"
+    volumes:
+      - ../ai/models:/app/models
+    restart: unless-stopped
+
+  vms-web:
+    image: ${IMAGE_NS:-wuben007}/openhomesentry-web:latest
+    build:
+      context: ../web
+      dockerfile: Dockerfile
+    container_name: ohs-web-internal
+    ports:
+      - "80:80"
+    depends_on:
+      - vms-api
+    restart: unless-stopped

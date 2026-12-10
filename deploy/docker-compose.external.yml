@@ -1,0 +1,38 @@
+# 公网实例（只读消费：录像回放 + 告警中心）
+# 连接同一套 PostgreSQL / Redis / 联通云盘，不连接 ZLM、不跑 AI、不写云盘
+#
+# 用法：
+#   使用远程镜像:  docker compose -f docker-compose.external.yml up -d
+#   使用本地构建:  docker compose -f docker-compose.external.yml up -d --build
+# 镜像命名空间通过 IMAGE_NS 覆盖（默认 wuben007）
+
+services:
+  vms-api:
+    image: ${IMAGE_NS:-wuben007}/openhomesentry-backend:latest
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: ohs-api-external
+    env_file: ../backend/.env
+    environment:
+      INSTANCE_ID: external-01
+      INSTANCE_ZONE: external
+      SERVER_ADDR: :8080
+      AI_ENABLED: "false"
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./data/cache-external:/app/data/cache
+    restart: unless-stopped
+
+  vms-web:
+    image: ${IMAGE_NS:-wuben007}/openhomesentry-web:latest
+    build:
+      context: ../web
+      dockerfile: Dockerfile
+    container_name: ohs-web-external
+    ports:
+      - "80:80"
+    depends_on:
+      - vms-api
+    restart: unless-stopped

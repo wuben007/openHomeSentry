@@ -1,0 +1,15 @@
+.tools/
+node_modules/
+dist/
+backend/.env
+backend/data/
+deploy/data/
+deploy/**/data/
+*.log
+.DS_Store
+.env
+!backend/.env.example
+.workbuddy/
+*.tsbuildinfo
+__pycache__/
+*.pyc

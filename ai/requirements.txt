@@ -1,0 +1,8 @@
+fastapi>=0.110.0
+uvicorn[standard]>=0.27.0
+pydantic>=2.5.0
+opencv-python-headless>=4.9.0
+numpy>=1.26.0
+# 可选：ultralytics YOLO（有 GPU 时启用目标检测）
+# ultralytics>=8.1.0
+# 人脸识别使用 OpenCV DNN 的 SFace 模型（见 DEPLOY.md，需单独下载 onnx 文件到 models/ 目录）
