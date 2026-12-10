@@ -57,4 +57,4 @@ GitHub Actions 自动构建并推送三个多架构镜像（`linux/amd64`、`lin
 
 ## 许可
 
-私有项目。
+本项目采用 [MIT License](LICENSE) 开源，可自由使用、修改和分发。
