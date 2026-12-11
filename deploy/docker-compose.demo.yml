@@ -50,8 +50,6 @@ services:
       dockerfile: Dockerfile
     container_name: ohs-demo-api
     environment:
-      INSTANCE_ID: demo-01
-      INSTANCE_ZONE: internal
       SERVER_ADDR: :8080
       JWT_SECRET: demo-secret-change-me
       CORS_ORIGINS: http://localhost:8080

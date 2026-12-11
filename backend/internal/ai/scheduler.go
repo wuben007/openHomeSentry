@@ -18,13 +18,13 @@ import (
 	"vms/internal/model"
 )
 
-// Scheduler 定时从 ZLM 抽帧送 AI Worker 分析（仅内网）
+// Scheduler 定时从 ZLM 抽帧送 AI Worker 分析
 type Scheduler struct {
-	cfg      *config.Config
-	db       *gorm.DB
+	cfg       *config.Config
+	db        *gorm.DB
 	workerURL string
-	http     *http.Client
-	stop     chan struct{}
+	http      *http.Client
+	stop      chan struct{}
 }
 
 func NewScheduler(cfg *config.Config, db *gorm.DB) *Scheduler {
@@ -38,13 +38,16 @@ func NewScheduler(cfg *config.Config, db *gorm.DB) *Scheduler {
 // Start 启动调度循环，每 2 秒扫描一次开启分析的流
 // onEvent 回调额外接收当前帧 base64，供业务层上传告警截图
 func (s *Scheduler) Start(onEvent func(ctx context.Context, streamID uuid.UUID, eventType, label, bbox, frameB64 string, confidence float64, eventTime time.Time) error) {
-	if !s.cfg.Instance.IsInternal() || !s.cfg.AI.Enabled { return }
+	if !s.cfg.AI.Enabled {
+		return
+	}
 	go func() {
 		ticker := time.NewTicker(2 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-s.stop: return
+			case <-s.stop:
+				return
 			case <-ticker.C:
 				s.tick(onEvent)
 			}
@@ -87,11 +90,15 @@ type analyzeResponse struct {
 func (s *Scheduler) tick(onEvent func(context.Context, uuid.UUID, string, string, string, string, float64, time.Time) error) {
 	ctx := context.Background()
 	var streams []model.Stream
-	if err := s.db.Where("status = 'online' AND analysis_enabled = true").Find(&streams).Error; err != nil { return }
+	if err := s.db.Where("status = 'online' AND analysis_enabled = true").Find(&streams).Error; err != nil {
+		return
+	}
 	for _, stream := range streams {
 		// 从 ZLM 截图接口取帧
 		frameB64, err := s.grabFrame(stream)
-		if err != nil { continue }
+		if err != nil {
+			continue
+		}
 		var rules []map[string]interface{}
 		s.db.Model(&model.DetectionRule{}).Where("stream_id = ? AND enabled = true", stream.ID).
 			Select("id, name, type, points, classes, min_score").Find(&rules)
@@ -117,12 +124,19 @@ func (s *Scheduler) tick(onEvent func(context.Context, uuid.UUID, string, string
 		}
 		body, _ := json.Marshal(req)
 		resp, err := s.http.Post(s.workerURL+"/analyze", "application/json", bytes.NewReader(body))
-		if err != nil { continue }
-		data, _ := io.ReadAll(resp.Body); resp.Body.Close()
+		if err != nil {
+			continue
+		}
+		data, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
 		var out analyzeResponse
-		if err := json.Unmarshal(data, &out); err != nil { continue }
+		if err := json.Unmarshal(data, &out); err != nil {
+			continue
+		}
 		for _, ev := range out.Events {
-			if ev.Type == "motion" && !stream.MotionEnabled { continue }
+			if ev.Type == "motion" && !stream.MotionEnabled {
+				continue
+			}
 			b, _ := json.Marshal(ev.BBox)
 			_ = onEvent(ctx, stream.ID, ev.Type, ev.Label, string(b), frameB64, ev.Confidence, time.Now())
 		}
@@ -134,10 +148,16 @@ func (s *Scheduler) grabFrame(stream model.Stream) (string, error) {
 	u := fmt.Sprintf("%s/index/api/getSnap?secret=%s&app=%s&stream=%s&timeout_sec=5",
 		s.cfg.ZLM.APIURL, s.cfg.ZLM.Secret, stream.App, stream.StreamID)
 	resp, err := s.http.Get(u)
-	if err != nil { return "", err }
+	if err != nil {
+		return "", err
+	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(resp.Body)
-	if err != nil { return "", err }
-	if len(data) < 100 { return "", fmt.Errorf("empty frame") }
+	if err != nil {
+		return "", err
+	}
+	if len(data) < 100 {
+		return "", fmt.Errorf("empty frame")
+	}
 	return base64.StdEncoding.EncodeToString(data), nil
 }

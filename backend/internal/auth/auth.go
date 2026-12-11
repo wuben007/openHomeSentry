@@ -31,14 +31,13 @@ type Claims struct {
 	UserID   string `json:"uid"`
 	Username string `json:"username"`
 	Role     string `json:"role"`
-	Zone     string `json:"zone"`
 	jwt.RegisteredClaims
 }
 
-func (m *Manager) Issue(userID, username, role, zone string) (string, error) {
+func (m *Manager) Issue(userID, username, role string) (string, error) {
 	now := time.Now()
 	claims := Claims{
-		UserID: userID, Username: username, Role: role, Zone: zone,
+		UserID: userID, Username: username, Role: role,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ExpiresAt: jwt.NewNumericDate(now.Add(24 * time.Hour)),
 			IssuedAt:  jwt.NewNumericDate(now),
@@ -54,7 +53,9 @@ func (m *Manager) Parse(tokenStr string) (*Claims, error) {
 		}
 		return m.secret, nil
 	})
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	return token.Claims.(*Claims), nil
 }
 
@@ -98,7 +99,10 @@ func RequireRole(roles ...string) gin.HandlerFunc {
 			return
 		}
 		for _, r := range roles {
-			if claims.Role == r || claims.Role == "admin" { c.Next(); return }
+			if claims.Role == r || claims.Role == "admin" {
+				c.Next()
+				return
+			}
 		}
 		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "forbidden"})
 	}

@@ -17,6 +17,7 @@ import (
 	"vms/internal/config"
 	"vms/internal/hub"
 	"vms/internal/model"
+	"vms/internal/restore"
 	"vms/internal/service"
 	"vms/internal/storage"
 	"vms/internal/store"
@@ -24,21 +25,22 @@ import (
 )
 
 type Handler struct {
-	cfg     *config.Config
-	store   *store.Store
-	auth    *auth.Manager
-	zlm     *zlm.Client
-	hub     *hub.Hub
-	svc     *service.Service
+	cfg      *config.Config
+	store    *store.Store
+	auth     *auth.Manager
+	zlm      *zlm.Client
+	hub      *hub.Hub
+	svc      *service.Service
+	restore  *restore.Service
 	upgrader websocket.Upgrader
 }
 
-func New(cfg *config.Config, s *store.Store, authMgr *auth.Manager, z *zlm.Client, h *hub.Hub, svc *service.Service) *Handler {
-	return &Handler{cfg: cfg, store: s, auth: authMgr, zlm: z, hub: h, svc: svc}
+func New(cfg *config.Config, s *store.Store, authMgr *auth.Manager, z *zlm.Client, h *hub.Hub, svc *service.Service, restoreSvc *restore.Service) *Handler {
+	return &Handler{cfg: cfg, store: s, auth: authMgr, zlm: z, hub: h, svc: svc, restore: restoreSvc}
 }
 
 func (h *Handler) Routes(r *gin.Engine) {
-	r.GET("/health", func(c *gin.Context) { c.JSON(200, gin.H{"status": "ok", "zone": h.cfg.Instance.Zone}) })
+	r.GET("/health", func(c *gin.Context) { c.JSON(200, gin.H{"status": "ok"}) })
 
 	api := r.Group("/api/v1")
 	{
@@ -48,7 +50,7 @@ func (h *Handler) Routes(r *gin.Engine) {
 	authed := api.Group("")
 	authed.Use(h.auth.Middleware())
 	{
-		// 流管理（仅内网支持写；公网只读展示共享流信息）
+		// 流管理
 		authed.GET("/streams", h.ListStreams)
 		authed.GET("/streams/:id", h.GetStream)
 		authed.POST("/streams", auth.RequireRole("admin", "operator"), h.CreateStream)
@@ -84,6 +86,10 @@ func (h *Handler) Routes(r *gin.Engine) {
 		// 存储
 		authed.GET("/storage/usage", h.StorageUsage)
 
+		// 从联通云盘历史目录恢复索引
+		authed.POST("/restore/scan", auth.RequireRole("admin", "operator"), h.RestoreScan)
+		authed.GET("/restore/records", h.RestoreRecords)
+
 		// 邮件通知设置（按用户）
 		authed.GET("/settings/mail", h.GetMailSettings)
 		authed.PUT("/settings/mail", h.UpdateMailSettings)
@@ -113,17 +119,25 @@ func (h *Handler) Routes(r *gin.Engine) {
 
 func (h *Handler) Login(c *gin.Context) {
 	var req struct{ Username, Password string }
-	if err := c.ShouldBindJSON(&req); err != nil { c.JSON(400, gin.H{"error": err.Error()}); return }
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
 	var u model.User
 	if err := h.store.DB.Where("username = ? AND status = 1", req.Username).First(&u).Error; err != nil {
-		c.JSON(401, gin.H{"error": "invalid credentials"}); return
+		c.JSON(401, gin.H{"error": "invalid credentials"})
+		return
 	}
 	if !auth.CheckPassword(u.Password, req.Password) {
-		c.JSON(401, gin.H{"error": "invalid credentials"}); return
+		c.JSON(401, gin.H{"error": "invalid credentials"})
+		return
 	}
-	token, err := h.auth.Issue(u.ID.String(), u.Username, u.Role, h.cfg.Instance.Zone)
-	if err != nil { c.JSON(500, gin.H{"error": err.Error()}); return }
-	c.JSON(200, gin.H{"token": token, "user": gin.H{"id": u.ID, "username": u.Username, "role": u.Role, "zone": h.cfg.Instance.Zone}})
+	token, err := h.auth.Issue(u.ID.String(), u.Username, u.Role)
+	if err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(200, gin.H{"token": token, "user": gin.H{"id": u.ID, "username": u.Username, "role": u.Role}})
 }
 
 func (h *Handler) Me(c *gin.Context) { c.JSON(200, auth.CurrentUser(c)) }
@@ -131,53 +145,84 @@ func (h *Handler) Me(c *gin.Context) { c.JSON(200, auth.CurrentUser(c)) }
 func (h *Handler) ListStreams(c *gin.Context) {
 	var streams []model.Stream
 	q := h.store.DB.Order("created_at desc")
-	if z := c.Query("zone"); z != "" { q = q.Where("zone = ?", z) }
-	if s := c.Query("status"); s != "" { q = q.Where("status = ?", s) }
-	if err := q.Find(&streams).Error; err != nil { c.JSON(500, gin.H{"error": err.Error()}); return }
+	if s := c.Query("status"); s != "" {
+		q = q.Where("status = ?", s)
+	}
+	if err := q.Find(&streams).Error; err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
 	c.JSON(200, streams)
 }
 
 func (h *Handler) GetStream(c *gin.Context) {
 	var s model.Stream
-	if err := h.store.DB.Where("id = ?", c.Param("id")).First(&s).Error; err != nil { c.JSON(404, gin.H{"error": "not found"}); return }
+	if err := h.store.DB.Where("id = ?", c.Param("id")).First(&s).Error; err != nil {
+		c.JSON(404, gin.H{"error": "not found"})
+		return
+	}
 	c.JSON(200, s)
 }
 
 func (h *Handler) CreateStream(c *gin.Context) {
 	var s model.Stream
-	if err := c.ShouldBindJSON(&s); err != nil { c.JSON(400, gin.H{"error": err.Error()}); return }
-	s.Zone = h.cfg.Instance.Zone
-	if s.ClipDurationSec == 0 { s.ClipDurationSec = h.cfg.Storage.ClipDurationSec }
-	if err := h.store.DB.Create(&s).Error; err != nil { c.JSON(500, gin.H{"error": err.Error()}); return }
+	if err := c.ShouldBindJSON(&s); err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
+	if s.ClipDurationSec == 0 {
+		s.ClipDurationSec = h.cfg.Storage.ClipDurationSec
+	}
+	if err := h.store.DB.Create(&s).Error; err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
 	c.JSON(201, s)
 }
 
 func (h *Handler) UpdateStream(c *gin.Context) {
 	var s model.Stream
-	if err := h.store.DB.Where("id = ?", c.Param("id")).First(&s).Error; err != nil { c.JSON(404, gin.H{"error": "not found"}); return }
-	if err := c.ShouldBindJSON(&s); err != nil { c.JSON(400, gin.H{"error": err.Error()}); return }
-	if err := h.store.DB.Save(&s).Error; err != nil { c.JSON(500, gin.H{"error": err.Error()}); return }
+	if err := h.store.DB.Where("id = ?", c.Param("id")).First(&s).Error; err != nil {
+		c.JSON(404, gin.H{"error": "not found"})
+		return
+	}
+	if err := c.ShouldBindJSON(&s); err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
+	if err := h.store.DB.Save(&s).Error; err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
 	c.JSON(200, s)
 }
 
 func (h *Handler) DeleteStream(c *gin.Context) {
-	if err := h.store.DB.Where("id = ?", c.Param("id")).Delete(&model.Stream{}).Error; err != nil { c.JSON(500, gin.H{"error": err.Error()}); return }
+	if err := h.store.DB.Where("id = ?", c.Param("id")).Delete(&model.Stream{}).Error; err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
 	c.Status(204)
 }
 
 // SyncStreams 从 ZLM 拉取流列表并同步到数据库
 func (h *Handler) SyncStreams(c *gin.Context) {
-	if !h.cfg.Instance.IsInternal() { c.JSON(403, gin.H{"error": "external instance cannot sync streams"}); return }
 	list, err := h.zlm.GetMediaList()
-	if err != nil { c.JSON(502, gin.H{"error": err.Error()}); return }
+	if err != nil {
+		c.JSON(502, gin.H{"error": err.Error()})
+		return
+	}
 	count := 0
 	for _, item := range list {
-		app, _ := item["app"].(string); streamID, _ := item["stream"].(string)
+		app, _ := item["app"].(string)
+		streamID, _ := item["stream"].(string)
 		var existing model.Stream
-		err := h.store.DB.Where("zone = ? AND app = ? AND stream_id = ?", h.cfg.Instance.Zone, app, streamID).First(&existing).Error
+		err := h.store.DB.Where("app = ? AND stream_id = ?", app, streamID).First(&existing).Error
 		if err != nil {
-			s := model.Stream{Zone: h.cfg.Instance.Zone, Name: streamID, App: app, StreamID: streamID, Status: "online", ClipDurationSec: h.cfg.Storage.ClipDurationSec}
-			if err := h.store.DB.Create(&s).Error; err == nil { count++ }
+			s := model.Stream{Name: streamID, App: app, StreamID: streamID, Status: "online", ClipDurationSec: h.cfg.Storage.ClipDurationSec}
+			if err := h.store.DB.Create(&s).Error; err == nil {
+				count++
+			}
 		} else {
 			h.store.DB.Model(&existing).Update("status", "online")
 		}
@@ -186,54 +231,93 @@ func (h *Handler) SyncStreams(c *gin.Context) {
 }
 
 func (h *Handler) PlayURL(c *gin.Context) {
-	app := c.Query("app"); stream := c.Query("stream"); schema := c.DefaultQuery("schema", "flv")
-	if app == "" || stream == "" { c.JSON(400, gin.H{"error": "app and stream required"}); return }
+	app := c.Query("app")
+	stream := c.Query("stream")
+	schema := c.DefaultQuery("schema", "flv")
+	if app == "" || stream == "" {
+		c.JSON(400, gin.H{"error": "app and stream required"})
+		return
+	}
 	c.JSON(200, gin.H{"url": h.zlm.PlayURL(app, stream, schema)})
 }
 
 func (h *Handler) ListRules(c *gin.Context) {
 	var rules []model.DetectionRule
-	if err := h.store.DB.Where("stream_id = ?", c.Param("id")).Find(&rules).Error; err != nil { c.JSON(500, gin.H{"error": err.Error()}); return }
+	if err := h.store.DB.Where("stream_id = ?", c.Param("id")).Find(&rules).Error; err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
 	c.JSON(200, rules)
 }
 func (h *Handler) CreateRule(c *gin.Context) {
 	var r model.DetectionRule
-	if err := c.ShouldBindJSON(&r); err != nil { c.JSON(400, gin.H{"error": err.Error()}); return }
+	if err := c.ShouldBindJSON(&r); err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
 	r.StreamID = parseUUID(c.Param("id"))
-	if err := h.store.DB.Create(&r).Error; err != nil { c.JSON(500, gin.H{"error": err.Error()}); return }
+	if err := h.store.DB.Create(&r).Error; err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
 	c.JSON(201, r)
 }
 func (h *Handler) UpdateRule(c *gin.Context) {
 	var r model.DetectionRule
-	if err := h.store.DB.Where("id = ?", c.Param("id")).First(&r).Error; err != nil { c.JSON(404, gin.H{"error": "not found"}); return }
-	if err := c.ShouldBindJSON(&r); err != nil { c.JSON(400, gin.H{"error": err.Error()}); return }
-	h.store.DB.Save(&r); c.JSON(200, r)
+	if err := h.store.DB.Where("id = ?", c.Param("id")).First(&r).Error; err != nil {
+		c.JSON(404, gin.H{"error": "not found"})
+		return
+	}
+	if err := c.ShouldBindJSON(&r); err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
+	h.store.DB.Save(&r)
+	c.JSON(200, r)
 }
 func (h *Handler) DeleteRule(c *gin.Context) {
-	h.store.DB.Where("id = ?", c.Param("id")).Delete(&model.DetectionRule{}); c.Status(204)
+	h.store.DB.Where("id = ?", c.Param("id")).Delete(&model.DetectionRule{})
+	c.Status(204)
 }
 
 func (h *Handler) ClipCalendar(c *gin.Context) {
 	days, _ := strconv.Atoi(c.DefaultQuery("days", "30"))
 	streamID := c.Query("stream_id")
 	result, err := h.svc.ClipCalendar(c.Request.Context(), streamID, days)
-	if err != nil { c.JSON(500, gin.H{"error": err.Error()}); return }
+	if err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
 	c.JSON(200, result)
 }
 
 func (h *Handler) ListClips(c *gin.Context) {
-	streamID := c.Query("stream_id"); eventType := c.Query("event_type")
-	start, _ := time.Parse(time.RFC3339, c.Query("start")); end, _ := time.Parse(time.RFC3339, c.Query("end"))
-	page, _ := strconv.Atoi(c.DefaultQuery("page", "1")); size, _ := strconv.Atoi(c.DefaultQuery("size", "50"))
-	if page < 1 { page = 1 }; if size < 1 || size > 200 { size = 50 }
+	streamID := c.Query("stream_id")
+	eventType := c.Query("event_type")
+	start, _ := time.Parse(time.RFC3339, c.Query("start"))
+	end, _ := time.Parse(time.RFC3339, c.Query("end"))
+	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	size, _ := strconv.Atoi(c.DefaultQuery("size", "50"))
+	if page < 1 {
+		page = 1
+	}
+	if size < 1 || size > 200 {
+		size = 50
+	}
 	clips, total, err := h.svc.ListClips(c.Request.Context(), streamID, eventType, start, end, page, size)
-	if err != nil { c.JSON(500, gin.H{"error": err.Error()}); return }
+	if err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
 	c.JSON(200, gin.H{"total": total, "page": page, "size": size, "items": clips})
 }
 
 func (h *Handler) PlayClip(c *gin.Context) {
 	url, err := h.svc.PlayClipURL(c.Request.Context(), c.Param("id"))
-	if err != nil { c.JSON(500, gin.H{"error": err.Error()}); return }
+	if err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
 	c.JSON(200, gin.H{"url": url, "mode": h.svc.PlaybackMode()})
 }
 
@@ -241,13 +325,20 @@ func (h *Handler) PlayClip(c *gin.Context) {
 // 前端始终访问此接口，避免跨域与 token 暴露问题
 func (h *Handler) StreamClip(c *gin.Context) {
 	result, err := h.svc.OpenClipStream(c.Request.Context(), c.Param("id"), c.GetHeader("Range"))
-	if err != nil { c.JSON(500, gin.H{"error": err.Error()}); return }
+	if err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
 	defer result.Reader.Close()
 	for k, v := range result.Headers {
-		if k == "X-Local-Path" { continue }
+		if k == "X-Local-Path" {
+			continue
+		}
 		c.Header(k, v)
 	}
-	if _, ok := result.Headers["Content-Type"]; !ok { c.Header("Content-Type", "video/mp4") }
+	if _, ok := result.Headers["Content-Type"]; !ok {
+		c.Header("Content-Type", "video/mp4")
+	}
 	c.Status(result.StatusCode)
 	_, _ = io.Copy(c.Writer, result.Reader)
 }
@@ -269,42 +360,72 @@ func (h *Handler) ServeClipFile(c *gin.Context) {
 // ServeSnapshot 代理云盘截图（fileId 可能是云盘 ID 或本地路径）
 func (h *Handler) ServeSnapshot(c *gin.Context) {
 	fileID := c.Param("fileId")
-	if fileID == "" { c.JSON(404, gin.H{"error": "not found"}); return }
+	if fileID == "" {
+		c.JSON(404, gin.H{"error": "not found"})
+		return
+	}
 	// 优先尝试本地缓存文件
 	local := filepath.Join(h.cfg.Storage.LocalCache, "_snapshots", fileID+".jpg")
-	if storage.FileExists(local) { c.File(local); return }
-	if h.svc == nil { c.JSON(404, gin.H{"error": "not found"}); return }
+	if storage.FileExists(local) {
+		c.File(local)
+		return
+	}
+	if h.svc == nil {
+		c.JSON(404, gin.H{"error": "not found"})
+		return
+	}
 	// 从云盘回源
 	data, err := h.svc.FetchSnapshot(c.Request.Context(), fileID)
-	if err != nil { c.JSON(404, gin.H{"error": "snapshot not found"}); return }
+	if err != nil {
+		c.JSON(404, gin.H{"error": "snapshot not found"})
+		return
+	}
 	c.Data(200, "image/jpeg", data)
 }
 
 func (h *Handler) ClipEvents(c *gin.Context) {
 	var events []model.AIEvent
-	if err := h.store.DB.Where("clip_id = ?", c.Param("id")).Order("event_time").Find(&events).Error; err != nil { c.JSON(500, gin.H{"error": err.Error()}); return }
+	if err := h.store.DB.Where("clip_id = ?", c.Param("id")).Order("event_time").Find(&events).Error; err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
 	c.JSON(200, events)
 }
 
 func (h *Handler) ListAlerts(c *gin.Context) {
-	status := c.Query("status"); level := c.Query("level"); streamID := c.Query("stream_id")
-	page, _ := strconv.Atoi(c.DefaultQuery("page", "1")); size, _ := strconv.Atoi(c.DefaultQuery("size", "50"))
+	status := c.Query("status")
+	level := c.Query("level")
+	streamID := c.Query("stream_id")
+	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	size, _ := strconv.Atoi(c.DefaultQuery("size", "50"))
 	alerts, total, err := h.svc.ListAlerts(c.Request.Context(), streamID, status, level, page, size)
-	if err != nil { c.JSON(500, gin.H{"error": err.Error()}); return }
+	if err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
 	c.JSON(200, gin.H{"total": total, "page": page, "items": alerts})
 }
 func (h *Handler) GetAlert(c *gin.Context) {
 	var a model.Alert
-	if err := h.store.DB.Where("id = ?", c.Param("id")).First(&a).Error; err != nil { c.JSON(404, gin.H{"error": "not found"}); return }
+	if err := h.store.DB.Where("id = ?", c.Param("id")).First(&a).Error; err != nil {
+		c.JSON(404, gin.H{"error": "not found"})
+		return
+	}
 	c.JSON(200, a)
 }
 func (h *Handler) HandleAlert(c *gin.Context) {
 	var req struct{ Status, Note string }
-	if err := c.ShouldBindJSON(&req); err != nil { c.JSON(400, gin.H{"error": err.Error()}); return }
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(400, gin.H{"error": err.Error()})
+		return
+	}
 	cl := auth.CurrentUser(c)
 	now := time.Now()
 	updates := map[string]interface{}{"status": req.Status, "handled_by": cl.Username, "handled_at": now}
-	if err := h.store.DB.Model(&model.Alert{}).Where("id = ?", c.Param("id")).Updates(updates).Error; err != nil { c.JSON(500, gin.H{"error": err.Error()}); return }
+	if err := h.store.DB.Model(&model.Alert{}).Where("id = ?", c.Param("id")).Updates(updates).Error; err != nil {
+		c.JSON(500, gin.H{"error": err.Error()})
+		return
+	}
 	c.JSON(200, gin.H{"ok": true})
 }
 func (h *Handler) AlertStats(c *gin.Context) {
@@ -314,20 +435,32 @@ func (h *Handler) AlertStats(c *gin.Context) {
 }
 
 func (h *Handler) ListEvents(c *gin.Context) {
-	streamID := c.Query("stream_id"); eventType := c.Query("type")
-	start, _ := time.Parse(time.RFC3339, c.Query("start")); end, _ := time.Parse(time.RFC3339, c.Query("end"))
+	streamID := c.Query("stream_id")
+	eventType := c.Query("type")
+	start, _ := time.Parse(time.RFC3339, c.Query("start"))
+	end, _ := time.Parse(time.RFC3339, c.Query("end"))
 	var events []model.AIEvent
 	q := h.store.DB.Order("event_time desc").Limit(500)
-	if streamID != "" { q = q.Where("stream_id = ?", streamID) }
-	if eventType != "" { q = q.Where("type = ?", eventType) }
-	if !start.IsZero() { q = q.Where("event_time >= ?", start) }
-	if !end.IsZero() { q = q.Where("event_time <= ?", end) }
-	q.Find(&events); c.JSON(200, events)
+	if streamID != "" {
+		q = q.Where("stream_id = ?", streamID)
+	}
+	if eventType != "" {
+		q = q.Where("type = ?", eventType)
+	}
+	if !start.IsZero() {
+		q = q.Where("event_time >= ?", start)
+	}
+	if !end.IsZero() {
+		q = q.Where("event_time <= ?", end)
+	}
+	q.Find(&events)
+	c.JSON(200, events)
 }
 
 func (h *Handler) StorageUsage(c *gin.Context) {
 	var usage []model.StorageUsage
-	h.store.DB.Order("date desc").Limit(500).Find(&usage); c.JSON(200, usage)
+	h.store.DB.Order("date desc").Limit(500).Find(&usage)
+	c.JSON(200, usage)
 }
 
 func (h *Handler) WS(c *gin.Context) {
@@ -335,27 +468,43 @@ func (h *Handler) WS(c *gin.Context) {
 		CheckOrigin: func(r *http.Request) bool { return true },
 	}
 	conn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
-	if err != nil { return }
+	if err != nil {
+		return
+	}
 	h.hub.Register(conn)
 	defer h.hub.Unregister(conn)
 	for {
 		_, _, err := conn.ReadMessage()
-		if err != nil { break }
+		if err != nil {
+			break
+		}
 	}
 }
 
 func (h *Handler) HookAuth() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if h.cfg.ZLM.HookToken == "" { c.Next(); return }
+		if h.cfg.ZLM.HookToken == "" {
+			c.Next()
+			return
+		}
 		token := c.GetHeader("X-Hook-Token")
-		if token == "" { token = c.Query("token") }
-		if token != h.cfg.ZLM.HookToken { c.JSON(403, gin.H{"code": -1, "msg": "invalid hook token"}); c.Abort(); return }
+		if token == "" {
+			token = c.Query("token")
+		}
+		if token != h.cfg.ZLM.HookToken {
+			c.JSON(403, gin.H{"code": -1, "msg": "invalid hook token"})
+			c.Abort()
+			return
+		}
 		c.Next()
 	}
 }
 
 func (h *Handler) OnPublish(c *gin.Context) {
-	var req struct{ App, Stream, IP string; Params string }
+	var req struct {
+		App, Stream, IP string
+		Params          string
+	}
 	c.ShouldBindJSON(&req)
 	c.JSON(200, gin.H{"code": 0, "msg": "success"})
 }
@@ -367,9 +516,18 @@ func (h *Handler) OnPlay(c *gin.Context) {
 }
 
 func (h *Handler) OnStreamChanged(c *gin.Context) {
-	var req struct{ App, Stream, Schema string; Regist bool }
-	if err := c.ShouldBindJSON(&req); err != nil { c.JSON(200, gin.H{"code": 0}); return }
-	status := "offline"; if req.Regist { status = "online" }
+	var req struct {
+		App, Stream, Schema string
+		Regist              bool
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(200, gin.H{"code": 0})
+		return
+	}
+	status := "offline"
+	if req.Regist {
+		status = "online"
+	}
 	h.store.DB.Model(&model.Stream{}).Where("app = ? AND stream_id = ?", req.App, req.Stream).Update("status", status)
 	c.JSON(200, gin.H{"code": 0, "msg": "success"})
 }
@@ -384,7 +542,9 @@ func (h *Handler) OnKeepalive(c *gin.Context) {
 
 func parseUUID(s string) uuid.UUID {
 	u, err := uuid.Parse(s)
-	if err != nil { return uuid.Nil }
+	if err != nil {
+		return uuid.Nil
+	}
 	return u
 }
 

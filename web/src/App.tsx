@@ -8,6 +8,7 @@ import Alerts from './pages/Alerts'
 import Events from './pages/Events'
 import StreamManage from './pages/StreamManage'
 import StorageUsage from './pages/StorageUsage'
+import DataRestore from './pages/DataRestore'
 import MailSettings from './pages/MailSettings'
 import FaceLibrary from './pages/FaceLibrary'
 
@@ -29,6 +30,7 @@ export default function App() {
           <Route path="events" element={<Events />} />
           <Route path="streams" element={<StreamManage />} />
           <Route path="storage" element={<StorageUsage />} />
+          <Route path="restore" element={<DataRestore />} />
           <Route path="faces" element={<FaceLibrary />} />
           <Route path="settings" element={<MailSettings />} />
         </Route>

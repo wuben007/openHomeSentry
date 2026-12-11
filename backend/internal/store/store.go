@@ -29,6 +29,12 @@ func New(c *config.Config) (*Store, error) {
 	if err := autoMigrate(db); err != nil {
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
+	// 兼容旧版：zone 列原为 NOT NULL 无默认值，单实例后不再写入，需放宽约束
+	for _, table := range []string{"streams", "clips", "alerts"} {
+		db.Exec(fmt.Sprintf("ALTER TABLE %s ALTER COLUMN zone DROP NOT NULL", table))
+		db.Exec(fmt.Sprintf("ALTER TABLE %s ALTER COLUMN zone SET DEFAULT ''", table))
+		db.Exec(fmt.Sprintf("UPDATE %s SET zone = '' WHERE zone IS NULL", table))
+	}
 	rdb := redis.NewClient(&redis.Options{
 		Addr: c.Redis.Addr, Password: c.Redis.Password, DB: c.Redis.DB,
 	})
@@ -39,7 +45,7 @@ func autoMigrate(db *gorm.DB) error {
 	return db.AutoMigrate(
 		&model.User{}, &model.Stream{}, &model.DetectionRule{}, &model.Clip{},
 		&model.AIEvent{}, &model.Alert{}, &model.OperationLog{}, &model.StorageUsage{},
-		&model.FacePerson{},
+		&model.FacePerson{}, &model.RestoreRecord{},
 	)
 }
 

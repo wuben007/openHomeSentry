@@ -1,4 +1,4 @@
-# 内网实例（全功能：ZLM 接入 + AI 分析 + 录制 + 告警）
+# 单实例部署（全功能：ZLM 接入 + AI 分析 + 录制 + 回放 + 告警 + 云盘归档/恢复）
 # 外部 PostgreSQL / Redis / 联通云盘通过 backend/.env 配置连接
 #
 # 用法：
@@ -12,14 +12,13 @@ services:
     build:
       context: ../backend
       dockerfile: Dockerfile
-    container_name: ohs-api-internal
+    container_name: ohs-api
     env_file: ../backend/.env
     environment:
-      INSTANCE_ID: internal-01
-      INSTANCE_ZONE: internal
       SERVER_ADDR: :8080
       AI_ENABLED: "true"
       AI_WORKER_URL: http://vms-ai:8000
+      RESTORE_ON_START: "true"
     ports:
       - "8080:8080"
       - "8081:8081"
@@ -49,7 +48,7 @@ services:
     build:
       context: ../web
       dockerfile: Dockerfile
-    container_name: ohs-web-internal
+    container_name: ohs-web
     ports:
       - "80:80"
     depends_on:

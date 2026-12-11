@@ -36,7 +36,6 @@ export default function Alerts() {
     { title: '级别', dataIndex: 'level', key: 'level', render: (v: string) => <Tag color={levelColors[v]}>{v === 'critical' ? '严重' : v === 'warning' ? '警告' : '提示'}</Tag> },
     { title: '标题', dataIndex: 'title', key: 'title' },
     { title: '内容', dataIndex: 'content', key: 'content', ellipsis: true },
-    { title: '区域', dataIndex: 'zone', key: 'zone', render: (v: string) => <Tag color={v === 'internal' ? 'blue' : 'green'}>{v === 'internal' ? '内网' : '公网'}</Tag> },
     { title: '状态', dataIndex: 'status', key: 'status', render: (v: string) => <Tag color={statusColors[v]}>{statusLabels[v]}</Tag> },
     { title: '操作', key: 'action', render: (_: any, r: Alert) => <Space>
       <Button type="link" size="small" onClick={() => setDetail(r)}>详情</Button>
@@ -66,7 +65,6 @@ export default function Alerts() {
           <Descriptions.Item label="时间">{dayjs(detail.event_time).format('YYYY-MM-DD HH:mm:ss')}</Descriptions.Item>
           <Descriptions.Item label="级别"><Tag color={levelColors[detail.level]}>{detail.level}</Tag></Descriptions.Item>
           <Descriptions.Item label="内容">{detail.content}</Descriptions.Item>
-          <Descriptions.Item label="区域">{detail.zone === 'internal' ? '内网' : '公网'}</Descriptions.Item>
           <Descriptions.Item label="状态"><Tag color={statusColors[detail.status]}>{statusLabels[detail.status]}</Tag></Descriptions.Item>
           {detail.snapshot_url && <Descriptions.Item label="截图">
             <Image

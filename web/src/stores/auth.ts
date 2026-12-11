@@ -2,7 +2,7 @@ import { create } from 'zustand'
 
 interface AuthState {
   token: string | null
-  user: { id: string; username: string; role: string; zone: string } | null
+  user: { id: string; username: string; role: string } | null
   setAuth: (token: string, user: AuthState['user']) => void
   logout: () => void
 }

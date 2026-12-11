@@ -1,9 +1,9 @@
 import { useState, useEffect } from 'react'
-import { Layout, Menu, Badge, Button, Dropdown, Avatar, Space, Tag } from 'antd'
+import { Layout, Menu, Badge, Button, Dropdown, Avatar, Space } from 'antd'
 import {
   VideoCameraOutlined, PlayCircleOutlined, AlertOutlined, DashboardOutlined,
   SettingOutlined, DatabaseOutlined, BellOutlined, LogoutOutlined, UserOutlined,
-  SmileOutlined, MailOutlined,
+  SmileOutlined, MailOutlined, CloudDownloadOutlined,
 } from '@ant-design/icons'
 import { Outlet, useNavigate, useLocation } from 'react-router-dom'
 import { useAuth } from '../stores/auth'
@@ -19,6 +19,7 @@ const menuItems = [
   { key: '/streams', icon: <SettingOutlined />, label: '流管理' },
   { key: '/faces', icon: <SmileOutlined />, label: '家人人脸库' },
   { key: '/storage', icon: <DatabaseOutlined />, label: '存储用量' },
+  { key: '/restore', icon: <CloudDownloadOutlined />, label: '数据恢复' },
   { key: '/settings', icon: <MailOutlined />, label: '邮件通知' },
 ]
 
@@ -61,7 +62,6 @@ export default function MainLayout() {
             <Badge count={alertCount} size="small">
               <Button type="text" icon={<BellOutlined />} onClick={() => navigate('/alerts')} />
             </Badge>
-            {user?.zone && <Tag color={user.zone === 'internal' ? 'blue' : 'green'}>{user.zone === 'internal' ? '内网' : '公网'}</Tag>}
             <Dropdown menu={{
               items: [{ key: 'logout', icon: <LogoutOutlined />, label: '退出登录' }],
               onClick: () => { logout(); navigate('/login') },

@@ -33,7 +33,6 @@ export function withToken(url: string): string {
 
 export interface Stream {
   id: string
-  zone: string
   name: string
   app: string
   stream_id: string
@@ -78,7 +77,6 @@ export interface Alert {
   clip_id: string
   clip_offset: number
   event_time: string
-  zone: string
 }
 
 export interface Rule {
@@ -90,4 +88,20 @@ export interface Rule {
   classes: string
   min_score: number
   enabled: boolean
+}
+
+export interface RestoreRecord {
+  id: string
+  created_at: string
+  scanned_dirs: number
+  scanned_files: number
+  created_clips: number
+  created_streams: number
+  linked_snaps: number
+  linked_sprites: number
+  skipped: number
+  errors: number
+  mode: string
+  detail: string
+  finished_at: string
 }

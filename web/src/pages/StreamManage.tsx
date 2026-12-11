@@ -12,7 +12,6 @@ export default function StreamManage() {
   const [form] = Form.useForm()
   const { user } = useAuth()
   const canEdit = user?.role === 'admin' || user?.role === 'operator'
-  const isInternal = user?.zone === 'internal'
 
   const load = async () => {
     setLoading(true)
@@ -37,13 +36,12 @@ export default function StreamManage() {
   const columns = [
     { title: '名称', dataIndex: 'name', key: 'name' },
     { title: '流 ID', dataIndex: 'stream_id', key: 'stream_id', render: (v: string, r: Stream) => `${r.app}/${v}` },
-    { title: '区域', dataIndex: 'zone', key: 'zone', render: (v: string) => <Tag color={v === 'internal' ? 'blue' : 'green'}>{v === 'internal' ? '内网' : '公网'}</Tag> },
     { title: '状态', dataIndex: 'status', key: 'status', render: (v: string) => <Tag color={v === 'online' ? 'success' : 'default'}>{v === 'online' ? '在线' : '离线'}</Tag> },
     { title: '存储', dataIndex: 'record_enabled', key: 'record_enabled', render: (v: boolean) => v ? <Tag color="green">开启</Tag> : <Tag>关闭</Tag> },
     { title: '保留天数', dataIndex: 'retention_days', key: 'retention_days' },
     { title: '分析', dataIndex: 'analysis_enabled', key: 'analysis_enabled', render: (v: boolean) => v ? <Tag color="blue">开启</Tag> : <Tag>关闭</Tag> },
     { title: '切片', dataIndex: 'clip_duration_sec', key: 'clip_duration_sec', render: (v: number) => `${v}s` },
-    { title: '操作', key: 'action', render: (_: any, r: Stream) => canEdit && isInternal ? <Space>
+    { title: '操作', key: 'action', render: (_: any, r: Stream) => canEdit ? <Space>
       <Button type="link" size="small" onClick={() => edit(r)}>配置</Button>
       <Popconfirm title="确定删除？" onConfirm={async () => { await api.delete(`/streams/${r.id}`); message.success('已删除'); load() }}>
         <Button type="link" size="small" danger>删除</Button>
@@ -56,8 +54,8 @@ export default function StreamManage() {
       <div className="page-header">
         <h1 className="page-title">流管理</h1>
         <Space>
-          {canEdit && isInternal && <Button type="primary" onClick={sync}>同步 ZLM 流</Button>}
-          {canEdit && isInternal && <Button onClick={() => { setEditing(null); form.resetFields(); setModal(true) }}>新增流</Button>}
+          {canEdit && <Button type="primary" onClick={sync}>同步 ZLM 流</Button>}
+          {canEdit && <Button onClick={() => { setEditing(null); form.resetFields(); setModal(true) }}>新增流</Button>}
           <Button onClick={load}>刷新</Button>
         </Space>
       </div>
