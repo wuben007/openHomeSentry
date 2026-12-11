@@ -50,6 +50,7 @@ type RedisConfig struct {
 
 type ZLMConfig struct {
 	APIURL       string
+	PlayURL      string // 浏览器可达的对外播放基址（容器部署时与 APIURL 不同）
 	Secret       string
 	HookToken    string
 	WebhookPort  string
@@ -96,7 +97,9 @@ func Load() (*Config, error) {
 			DB: envInt("REDIS_DB", 0),
 		},
 		ZLM: ZLMConfig{
-			APIURL: env("ZLM_API_URL", "http://127.0.0.1:80"), Secret: env("ZLM_SECRET", ""),
+			APIURL: env("ZLM_API_URL", "http://127.0.0.1:80"),
+			PlayURL: env("ZLM_PLAY_URL", ""), // 留空则回退到 APIURL
+			Secret: env("ZLM_SECRET", ""),
 			HookToken: env("ZLM_HOOK_TOKEN", ""), WebhookPort: env("ZLM_WEBHOOK_PORT", "8081"),
 		},
 		Storage: StorageConfig{

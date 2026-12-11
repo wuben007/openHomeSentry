@@ -11,14 +11,18 @@ import (
 )
 
 type Client struct {
-	baseURL string
-	secret  string
-	http    *http.Client
+	baseURL    string // API 调用地址（容器内可达）
+	playBaseURL string // 浏览器播放地址（对外可达），留空则同 baseURL
+	secret     string
+	http       *http.Client
 }
 
-func New(apiURL, secret string) *Client {
+func New(apiURL, playURL, secret string) *Client {
+	if playURL == "" { playURL = apiURL }
 	return &Client{
-		baseURL: strings.TrimRight(apiURL, "/"), secret: secret,
+		baseURL: strings.TrimRight(apiURL, "/"),
+		playBaseURL: strings.TrimRight(playURL, "/"),
+		secret: secret,
 		http: &http.Client{Timeout: 10 * time.Second},
 	}
 }
@@ -92,12 +96,14 @@ func (c *Client) StopRecord(app, stream string) error {
 	return err
 }
 
-// PlayURL 生成播放地址
+// PlayURL 生成播放地址（用浏览器可达的 playBaseURL）
+// 新版 ZLM(>=2024) 的 HTTP-FLV 后缀为 .live.flv，HLS 为 /{stream}/hls.m3u8
 func (c *Client) PlayURL(app, stream, schema string) string {
 	switch schema {
-	case "hls": return fmt.Sprintf("%s/%s/%s.m3u8", c.baseURL, app, stream)
-	case "flv": return fmt.Sprintf("%s/%s/%s.flv", c.baseURL, app, stream)
-	case "rtc": return fmt.Sprintf("%s/index/api/webrtc?app=%s&stream=%s&type=play", c.baseURL, app, stream)
-	default: return fmt.Sprintf("%s/%s/%s.flv", c.baseURL, app, stream)
+	case "hls": return fmt.Sprintf("%s/%s/%s/hls.m3u8", c.playBaseURL, app, stream)
+	case "flv": return fmt.Sprintf("%s/%s/%s.live.flv", c.playBaseURL, app, stream)
+	case "ts":  return fmt.Sprintf("%s/%s/%s.live.ts", c.playBaseURL, app, stream)
+	case "rtc": return fmt.Sprintf("%s/index/api/webrtc?app=%s&stream=%s&type=play", c.playBaseURL, app, stream)
+	default: return fmt.Sprintf("%s/%s/%s.live.flv", c.playBaseURL, app, stream)
 	}
 }

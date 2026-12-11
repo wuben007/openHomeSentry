@@ -49,7 +49,7 @@ func main() {
 		adapter = storage.NewWoPanAdapter(cfg.WoPan.AccessToken, cfg.WoPan.RefreshToken, cfg.WoPan.FamilyID, cfg.WoPan.RootDirID)
 	}
 	cache := storage.NewLocalCache(cfg.Storage.LocalCache, cfg.Storage.CacheMaxGB)
-	z := zlm.New(cfg.ZLM.APIURL, cfg.ZLM.Secret)
+	z := zlm.New(cfg.ZLM.APIURL, cfg.ZLM.PlayURL, cfg.ZLM.Secret)
 	svc := service.New(cfg, s, adapter, cache, h)
 	hdlr := handler.New(cfg, s, authMgr, z, h, svc)
 
@@ -125,6 +125,14 @@ func createDefaultAdmin(db *gorm.DB) {
 	db.Model(&model.User{}).Count(&count)
 	if count > 0 { return }
 	pw, _ := auth.HashPassword("admin123")
-	db.Create(&model.User{Username: "admin", Password: pw, RealName: "系统管理员", Role: "admin", Status: 1})
+	// jsonb 字段必须填合法 JSON，空字符串会被 PostgreSQL 拒绝（22P02）
+	admin := model.User{
+		Username: "admin", Password: pw, RealName: "系统管理员", Role: "admin", Status: 1,
+		MailRecipients: "[]", MailEventTypes: "[]",
+	}
+	if err := db.Create(&admin).Error; err != nil {
+		log.Printf("create default admin failed: %v", err)
+		return
+	}
 	log.Println("created default admin / admin123")
 }

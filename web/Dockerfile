@@ -1,5 +1,7 @@
 # ---------- build ----------
 FROM node:20-alpine AS builder
+# 使用国内 npm 镜像加速
+RUN npm config set registry https://registry.npmmirror.com
 WORKDIR /build
 COPY package.json package-lock.json* ./
 RUN npm install

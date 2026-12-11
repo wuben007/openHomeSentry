@@ -103,6 +103,28 @@ IMAGE_NS=yourname docker compose -f docker-compose.internal.yml up -d
 | `openhomesentry-ai` | AI 分析 Worker | 8000 |
 | `openhomesentry-web` | React 前端 + nginx 反向代理 | 80 |
 
+### 本机一键演示（含 ZLM + 管理界面 + 测试流）
+
+`deploy/docker-compose.demo.yml` 自带 PostgreSQL、Redis、ZLMediaKit（含 webassist 管理界面）和一路 ffmpeg 测试流，无需外部依赖即可在本机看完整效果：
+
+```bash
+cd deploy && docker compose -f docker-compose.demo.yml up -d --build
+```
+
+访问：
+
+| 地址 | 说明 | 账号/密钥 |
+|---|---|---|
+| `http://localhost:8080` | HomeSentry 监控台 | `admin / admin123` |
+| `http://localhost:8082/webassist/?secret=ohsdemo-fixed-secret-2026` | ZLM 管理界面（流列表/WebRTC/代理/服务器配置） | secret 见 URL |
+| `http://localhost:18080/health` | 后端健康检查 | — |
+
+流管理页点「同步 ZLM 流」，测试流 `live/cam001` 会出现在实时预览中（testsrc2 彩条测试画面）。推送测试流由 `pusher` 服务完成，不需要时注释掉即可。
+
+演示编排里的 ZLM secret 固定为 `ohsdemo-fixed-secret-2026`（已写入 volume 的 config.ini）。生产环境请改成自己的随机密钥，并通过 `ZLM_SECRET` 配给后端。
+
+**ZLM 播放地址格式**：新版 ZLM 的 HTTP-FLV 后缀是 `.live.flv`（如 `/live/cam001.live.flv`），HLS 是 `/{app}/{stream}/hls.m3u8`，不是旧版的 `/live/cam001.flv`。后端 `PlayURL` 已按新版格式生成；容器内 API 地址用 `ZLM_API_URL`，浏览器播放地址用 `ZLM_PLAY_URL` 单独配置（内外网不一致时必需）。
+
 ## 七、验证
 
 1. 访问前端 `http://<实例IP>:5173`，默认账号 `admin / admin123`（首次启动自动创建，请立即修改）。

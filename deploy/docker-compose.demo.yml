@@ -1,0 +1,123 @@
+# 本机演示：自带 PostgreSQL + Redis + ZLM（含 webassist 管理界面），构建后端 + 前端
+# 录制/AI/云盘因缺少 token 会降级，不影响界面与登录
+services:
+  zlm:
+    image: zlmediakit/zlmediakit:master
+    container_name: ohs-demo-zlm
+    environment:
+      MODE: standalone
+      TZ: Asia/Shanghai
+    ports:
+      - "8082:80"       # HTTP API + webassist 管理界面 + FLV/HLS 播放
+      - "1935:1935"     # RTMP 推/拉流
+      - "8554:554"      # RTSP
+      - "10000:10000"   # RTP
+      - "10000:10000/udp"
+    volumes:
+      - demo-zlm-conf:/opt/media/conf
+      - demo-zlm-record:/opt/media/record
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: ohs-demo-postgres
+    environment:
+      POSTGRES_USER: vms
+      POSTGRES_PASSWORD: vms123
+      POSTGRES_DB: vms
+      TZ: Asia/Shanghai
+    volumes:
+      - demo-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vms -d vms"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: ohs-demo-redis
+    command: redis-server --save "" --appendonly no
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  vms-api:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: ohs-demo-api
+    environment:
+      INSTANCE_ID: demo-01
+      INSTANCE_ZONE: internal
+      SERVER_ADDR: :8080
+      JWT_SECRET: demo-secret-change-me
+      CORS_ORIGINS: http://localhost:8080
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: vms
+      DB_PASSWORD: vms123
+      DB_NAME: vms
+      DB_SSLMODE: disable
+      REDIS_ADDR: redis:6379
+      REDIS_PASSWORD: ""
+      REDIS_DB: "0"
+      ZLM_API_URL: http://zlm:80
+      ZLM_PLAY_URL: http://localhost:8082
+      ZLM_SECRET: "ohsdemo-fixed-secret-2026"
+      STORAGE_DRIVER: wopan
+      STORAGE_LOCAL_CACHE: /app/data/cache
+      CLIP_DURATION_SECONDS: "120"
+      AI_ENABLED: "false"
+    ports:
+      - "18080:8080"
+    volumes:
+      - demo-cache:/app/data/cache
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      zlm:
+        condition: service_started
+    restart: unless-stopped
+
+  vms-web:
+    build:
+      context: ../web
+      dockerfile: Dockerfile
+    container_name: ohs-demo-web
+    ports:
+      - "8080:80"
+    depends_on:
+      - vms-api
+    restart: unless-stopped
+
+  # 测试流推流器：用 ffmpeg 生成一路测试画面推到 ZLM，便于预览验证
+  # 不需要测试流时可注释掉此服务
+  pusher:
+    image: deploy-vms-api:latest
+    container_name: ohs-demo-pusher
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        exec ffmpeg -re -f lavfi -i testsrc2=size=640x360:rate=25 \
+          -f lavfi -i sine=frequency=440:sample_rate=44100 \
+          -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p \
+          -c:a aac -f flv rtmp://zlm:1935/live/cam001
+    depends_on:
+      zlm:
+        condition: service_started
+      vms-api:
+        condition: service_started
+    restart: unless-stopped
+    healthcheck:
+      disable: true
+
+volumes:
+  demo-pgdata:
+  demo-cache:
+  demo-zlm-conf:
+  demo-zlm-record:
