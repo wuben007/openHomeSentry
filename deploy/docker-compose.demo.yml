@@ -93,26 +93,22 @@ services:
       - vms-api
     restart: unless-stopped
 
-  # 测试流推流器：用 ffmpeg 生成一路测试画面推到 ZLM，便于预览验证
-  # 不需要测试流时可注释掉此服务
-  pusher:
-    image: deploy-vms-api:latest
-    container_name: ohs-demo-pusher
-    entrypoint: ["/bin/sh", "-c"]
-    command:
-      - |
-        exec ffmpeg -re -f lavfi -i testsrc2=size=640x360:rate=25 \
-          -f lavfi -i sine=frequency=440:sample_rate=44100 \
-          -c:v libx264 -preset ultrafast -tune zerolatency -pix_fmt yuv420p \
-          -c:a aac -f flv rtmp://zlm:1935/live/cam001
+  # 和目取流网关：抓取和目摄像头流，通过内置推流推到 ZLM 的 RTMP
+  # 管理面 http://localhost:8081，首次初始化 admin / hs-admin-2026，主密钥 hs-master-2026
+  # 流配置：登录管理面 → 导入和目账号 → 添加 cmcc-v1 流 → 在流上配置推流到 rtmp://zlm:1935/live/{流名}
+  oga:
+    image: wufei2019/open-ga:latest
+    container_name: ohs-demo-oga
+    environment:
+      TZ: Asia/Shanghai
+    ports:
+      - "8081:8080"     # open-ga 管理面
+    volumes:
+      - ./oga-data:/data
     depends_on:
       zlm:
         condition: service_started
-      vms-api:
-        condition: service_started
     restart: unless-stopped
-    healthcheck:
-      disable: true
 
 volumes:
   demo-pgdata:

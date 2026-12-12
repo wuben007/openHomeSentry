@@ -105,3 +105,30 @@ export interface RestoreRecord {
   detail: string
   finished_at: string
 }
+
+export interface StorageProvider {
+  provider: 'aliyun' | 'wopan' | 'local'
+  name: string
+  configured: boolean
+  active: boolean
+  display_name?: string
+  masked_token?: string
+  status?: string
+  status_msg?: string
+  token_expires?: string | null
+}
+
+export interface QRCodeResult {
+  session_id: string
+  image: string
+  expires_in: number
+  provider: string
+}
+
+export interface PollResult {
+  status: 'waiting' | 'scanned' | 'confirmed' | 'expired' | 'error'
+  tip: string
+  display_name?: string
+  provider?: string
+  credential_id?: string
+}

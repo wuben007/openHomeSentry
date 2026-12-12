@@ -5,6 +5,7 @@ backend/.env
 backend/data/
 deploy/data/
 deploy/**/data/
+deploy/oga-data/
 *.log
 .DS_Store
 .env

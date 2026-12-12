@@ -14,6 +14,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"vms/internal/auth"
+	"vms/internal/cloudauth"
 	"vms/internal/config"
 	"vms/internal/hub"
 	"vms/internal/model"
@@ -25,19 +26,23 @@ import (
 )
 
 type Handler struct {
-	cfg      *config.Config
-	store    *store.Store
-	auth     *auth.Manager
-	zlm      *zlm.Client
-	hub      *hub.Hub
-	svc      *service.Service
-	restore  *restore.Service
-	upgrader websocket.Upgrader
+	cfg       *config.Config
+	store     *store.Store
+	auth      *auth.Manager
+	zlm       *zlm.Client
+	hub       *hub.Hub
+	svc       *service.Service
+	restore   *restore.Service
+	cloudAuth *cloudauth.Manager
+	factory   *storage.Factory
+	upgrader  websocket.Upgrader
 }
 
-func New(cfg *config.Config, s *store.Store, authMgr *auth.Manager, z *zlm.Client, h *hub.Hub, svc *service.Service, restoreSvc *restore.Service) *Handler {
-	return &Handler{cfg: cfg, store: s, auth: authMgr, zlm: z, hub: h, svc: svc, restore: restoreSvc}
+func New(cfg *config.Config, s *store.Store, authMgr *auth.Manager, z *zlm.Client, h *hub.Hub, svc *service.Service, restoreSvc *restore.Service, cloudAuth *cloudauth.Manager, factory *storage.Factory) *Handler {
+	return &Handler{cfg: cfg, store: s, auth: authMgr, zlm: z, hub: h, svc: svc, restore: restoreSvc, cloudAuth: cloudAuth, factory: factory}
 }
+
+func (h *Handler) SetFactory(f *storage.Factory) { h.factory = f }
 
 func (h *Handler) Routes(r *gin.Engine) {
 	r.GET("/health", func(c *gin.Context) { c.JSON(200, gin.H{"status": "ok"}) })
@@ -85,6 +90,14 @@ func (h *Handler) Routes(r *gin.Engine) {
 
 		// 存储
 		authed.GET("/storage/usage", h.StorageUsage)
+
+		// 云盘存储配置与扫码登录
+		authed.GET("/storage/providers", h.ListStorageProviders)
+		authed.POST("/storage/qrcode/:provider", auth.RequireRole("admin"), h.GenStorageQR)
+		authed.GET("/storage/qrcode/:provider/:session", auth.RequireRole("admin"), h.PollStorageQR)
+		authed.POST("/storage/activate/:provider", auth.RequireRole("admin"), h.ActivateStorage)
+		authed.DELETE("/storage/credential/:provider", auth.RequireRole("admin"), h.DeleteStorageCredential)
+		authed.POST("/storage/test/:provider", auth.RequireRole("admin"), h.TestStorage)
 
 		// 从联通云盘历史目录恢复索引
 		authed.POST("/restore/scan", auth.RequireRole("admin", "operator"), h.RestoreScan)

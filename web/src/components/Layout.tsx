@@ -3,7 +3,7 @@ import { Layout, Menu, Badge, Button, Dropdown, Avatar, Space } from 'antd'
 import {
   VideoCameraOutlined, PlayCircleOutlined, AlertOutlined, DashboardOutlined,
   SettingOutlined, DatabaseOutlined, BellOutlined, LogoutOutlined, UserOutlined,
-  SmileOutlined, MailOutlined, CloudDownloadOutlined,
+  SmileOutlined, MailOutlined, CloudDownloadOutlined, CloudServerOutlined,
 } from '@ant-design/icons'
 import { Outlet, useNavigate, useLocation } from 'react-router-dom'
 import { useAuth } from '../stores/auth'
@@ -19,6 +19,7 @@ const menuItems = [
   { key: '/streams', icon: <SettingOutlined />, label: '流管理' },
   { key: '/faces', icon: <SmileOutlined />, label: '家人人脸库' },
   { key: '/storage', icon: <DatabaseOutlined />, label: '存储用量' },
+  { key: '/storage/settings', icon: <CloudServerOutlined />, label: '存储设置' },
   { key: '/restore', icon: <CloudDownloadOutlined />, label: '数据恢复' },
   { key: '/settings', icon: <MailOutlined />, label: '邮件通知' },
 ]

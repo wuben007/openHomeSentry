@@ -171,6 +171,35 @@ type RestoreRecord struct {
 	FinishedAt     time.Time `json:"finished_at"`
 }
 
+// StorageCredential 云盘存储凭据（后台扫码登录写入）
+// Provider: aliyun | wopan；同一 provider 只保留一条（唯一索引 provider）
+type StorageCredential struct {
+	Base
+	Provider     string    `gorm:"size:16;not null;uniqueIndex" json:"provider"` // aliyun | wopan
+	DisplayName  string    `gorm:"size:128" json:"display_name"`                 // 账号昵称
+	AccessToken  string    `gorm:"size:2048;not null" json:"-"`                  // access_token（不对外暴露）
+	RefreshToken string    `gorm:"size:2048" json:"-"`                           // refresh_token（不对外暴露）
+	DriveID      string    `gorm:"size:128" json:"drive_id"`                     // 阿里云盘 driveId
+	RootDirID    string    `gorm:"size:128" json:"root_dir_id"`                  // 根目录 fileId
+	Extra        string    `gorm:"type:jsonb" json:"-"`                          // 扩展信息 JSON
+	Active       bool      `gorm:"default:false;index" json:"active"`            // 当前激活的后端
+	TokenExpires time.Time `json:"token_expires"`                                // access_token 过期时间
+	LastSyncAt   time.Time `json:"last_sync_at"`                                 // 最近刷新时间
+	Status       string    `gorm:"size:16;default:ok" json:"status"`             // ok | expired | error
+	StatusMsg    string    `gorm:"size:512" json:"status_msg"`
+}
+
+// MaskedAccessToken 返回脱敏令牌，供界面回显
+func (c *StorageCredential) MaskedAccessToken() string {
+	if c.AccessToken == "" {
+		return ""
+	}
+	if len(c.AccessToken) <= 8 {
+		return "****"
+	}
+	return c.AccessToken[:4] + "****" + c.AccessToken[len(c.AccessToken)-4:]
+}
+
 // OperationLog 操作日志
 type OperationLog struct {
 	Base

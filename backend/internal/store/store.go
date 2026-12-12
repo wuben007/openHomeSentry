@@ -45,7 +45,7 @@ func autoMigrate(db *gorm.DB) error {
 	return db.AutoMigrate(
 		&model.User{}, &model.Stream{}, &model.DetectionRule{}, &model.Clip{},
 		&model.AIEvent{}, &model.Alert{}, &model.OperationLog{}, &model.StorageUsage{},
-		&model.FacePerson{}, &model.RestoreRecord{},
+		&model.FacePerson{}, &model.RestoreRecord{}, &model.StorageCredential{},
 	)
 }
 

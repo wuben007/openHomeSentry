@@ -16,6 +16,7 @@ type Config struct {
 	ZLM     ZLMConfig
 	Storage StorageConfig
 	WoPan   WoPanConfig
+	Aliyun  AliyunConfig
 	AI      AIConfig
 	Restore RestoreConfig
 }
@@ -54,7 +55,7 @@ type ZLMConfig struct {
 }
 
 type StorageConfig struct {
-	Driver          string // "wopan" | "local"
+	Driver          string // "aliyun" | "wopan" | "local"
 	LocalCache      string
 	CacheMaxGB      int
 	ClipDurationSec int
@@ -64,6 +65,13 @@ type WoPanConfig struct {
 	AccessToken  string
 	RefreshToken string
 	FamilyID     string
+	RootDirID    string
+}
+
+type AliyunConfig struct {
+	AccessToken  string
+	RefreshToken string
+	DriveID      string
 	RootDirID    string
 }
 
@@ -102,6 +110,10 @@ func Load() (*Config, error) {
 		WoPan: WoPanConfig{
 			AccessToken: env("WOPAN_ACCESS_TOKEN", ""), RefreshToken: env("WOPAN_REFRESH_TOKEN", ""),
 			FamilyID: env("WOPAN_FAMILY_ID", ""), RootDirID: env("WOPAN_ROOT_DIR_ID", "0"),
+		},
+		Aliyun: AliyunConfig{
+			AccessToken: env("ALIYUN_ACCESS_TOKEN", ""), RefreshToken: env("ALIYUN_REFRESH_TOKEN", ""),
+			DriveID: env("ALIYUN_DRIVE_ID", ""), RootDirID: env("ALIYUN_ROOT_DIR_ID", "root"),
 		},
 		AI: AIConfig{
 			WorkerURL: env("AI_WORKER_URL", "http://127.0.0.1:8000"), Enabled: envBool("AI_ENABLED", true),

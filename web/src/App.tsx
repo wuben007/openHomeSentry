@@ -11,6 +11,7 @@ import StorageUsage from './pages/StorageUsage'
 import DataRestore from './pages/DataRestore'
 import MailSettings from './pages/MailSettings'
 import FaceLibrary from './pages/FaceLibrary'
+import StorageSettings from './pages/StorageSettings'
 
 function PrivateRoute({ children }: { children: React.ReactNode }) {
   const token = useAuth((s) => s.token)
@@ -30,6 +31,7 @@ export default function App() {
           <Route path="events" element={<Events />} />
           <Route path="streams" element={<StreamManage />} />
           <Route path="storage" element={<StorageUsage />} />
+          <Route path="storage/settings" element={<StorageSettings />} />
           <Route path="restore" element={<DataRestore />} />
           <Route path="faces" element={<FaceLibrary />} />
           <Route path="settings" element={<MailSettings />} />

@@ -18,6 +18,7 @@ import (
 	"gorm.io/gorm"
 	"vms/internal/ai"
 	"vms/internal/auth"
+	"vms/internal/cloudauth"
 	"vms/internal/config"
 	"vms/internal/handler"
 	"vms/internal/hub"
@@ -49,10 +50,29 @@ func main() {
 	h := hub.New(s.Redis)
 	h.StartSubscriber(context.Background())
 
-	var adapter storage.Adapter
-	if cfg.Storage.Driver == "wopan" && cfg.WoPan.AccessToken != "" {
-		adapter = storage.NewWoPanAdapter(cfg.WoPan.AccessToken, cfg.WoPan.RefreshToken, cfg.WoPan.FamilyID, cfg.WoPan.RootDirID)
+	// 云盘扫码登录管理 + 动态存储适配器工厂
+	cloudAuth := cloudauth.NewManager(s.DB, cloudauth.NewRedisAdapter(s.Redis))
+	credentialProvider := func(provider string) (*model.StorageCredential, error) {
+		return cloudAuth.GetCredential(context.Background(), provider)
 	}
+	tokenSaver := func(provider, access, refresh, driveID string, expires time.Time) {
+		cred, err := cloudAuth.GetCredential(context.Background(), provider)
+		if err != nil {
+			return
+		}
+		cred.AccessToken = access
+		cred.RefreshToken = refresh
+		cred.DriveID = driveID
+		cred.TokenExpires = expires
+		cred.LastSyncAt = time.Now()
+		if err := s.DB.Save(cred).Error; err != nil {
+			log.Printf("save refreshed token for %s failed: %v", provider, err)
+		}
+	}
+	factory := storage.NewFactory(cfg, s.DB, credentialProvider, tokenSaver)
+	adapter, activeDriver := factory.Build(context.Background())
+	log.Printf("storage driver: %s", activeDriver)
+
 	cache := storage.NewLocalCache(cfg.Storage.LocalCache, cfg.Storage.CacheMaxGB)
 	z := zlm.New(cfg.ZLM.APIURL, cfg.ZLM.PlayURL, cfg.ZLM.Secret)
 	svc := service.New(cfg, s, adapter, cache, h)
@@ -86,7 +106,7 @@ func main() {
 
 	// 历史数据恢复：从联通云盘目录重建本地索引（启动自动 + API 手动）
 	restoreSvc := restore.New(cfg, s.DB, adapter, cache)
-	hdlr := handler.New(cfg, s, authMgr, z, h, svc, restoreSvc)
+	hdlr := handler.New(cfg, s, authMgr, z, h, svc, restoreSvc, cloudAuth, factory)
 	if cfg.Restore.OnStart && adapter != nil {
 		go func() {
 			if _, err := restoreSvc.ScanAll(context.Background()); err != nil {
