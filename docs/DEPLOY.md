@@ -12,11 +12,13 @@ HomeSentry 采用**单实例全功能**部署：一套服务同时负责 ZLM 取
 
 ## 二、前置准备
 
+使用下文「全流程一键部署」时只需 Docker 与摄像头账号：PostgreSQL、Redis、ZLM、AI Worker 由 compose 自带，云盘在界面扫码登录即可，无需手工准备 token。若使用外部依赖方式（`docker-compose.yml`），则需：
+
 1. 外部 PostgreSQL（建议 14+），创建数据库 `vms`。
 2. 外部 Redis（建议 6+）。
-3. 联通云盘个人账号的 `access_token` 和 `refresh_token`。
+3. 云盘凭据（可选）：推荐界面扫码，或在环境变量中提供 `access_token` / `refresh_token`。
 4. ZLMediaKit 服务，开启 HTTP API 和 Hook。
-5. 本机安装 `ffmpeg`（录制与缩略图依赖；Docker 镜像已内置）。
+5. `ffmpeg` 为录制与缩略图依赖；Docker 镜像已内置，宿主机无需安装。
 
 ## 三、配置
 
@@ -106,9 +108,40 @@ IMAGE_NS=yourname docker compose -f docker-compose.yml up -d
 | `openhomesentry-ai` | AI 分析 Worker | 8000 |
 | `openhomesentry-web` | React 前端 + nginx 反向代理 | 80 |
 
-### 本机一键演示（含 ZLM + 管理界面 + 测试流）
+### 全流程一键部署（推荐，本地已验证链路）
 
-`deploy/docker-compose.demo.yml` 自带 PostgreSQL、Redis、ZLMediaKit（含 webassist 管理界面）和一路 ffmpeg 测试流，无需外部依赖即可在本机看完整效果：
+`deploy/docker-compose.full.yml` 把本机跑通的完整链路固化为一套编排：
+
+**和目摄像头 → open-ga 抓流 → RTMP 推 ZLM → HomeSentry 取流/AI 分析/录像切片/云盘归档/回放**
+
+自带 PostgreSQL、Redis、ZLMediaKit（含 webassist 管理界面）与 AI Worker，全部参数由 `deploy/.env` 控制：
+
+```bash
+cd deploy
+cp .env.example .env
+# 修改 .env：POSTGRES_PASSWORD / JWT_SECRET / ZLM_SECRET / ZLM_HOOK_TOKEN 等
+# 如需自动建流推流，再填写 CAM_ACCOUNT / CAM_PASSWORD / CAM_MAC
+./deploy.sh
+```
+
+`deploy.sh` 会完成：生成注入 secret 的 ZLM 配置 → `docker compose up -d --build` → 等待后端与 ZLM 健康 → 可选地建流并推到 ZLM → HomeSentry 同步流。
+
+访问：
+
+| 地址 | 说明 | 账号/密钥 |
+|---|---|---|
+| `http://localhost:8080` | HomeSentry 监控台 | `admin` / `.env` 中 `HS_ADMIN_PASS` |
+| `http://localhost:18080/health` | 后端健康检查 | — |
+| `http://localhost:8082/webassist/?secret=<ZLM_SECRET>` | ZLM 管理界面 | `.env` 中 `ZLM_SECRET` |
+| `http://localhost:8081` | open-ga 管理面 | `.env` 中 `OGA_ADMIN_USER/PASS` |
+
+设备离线后恢复：`./oga-setup.sh online`；查看链路状态：`./oga-setup.sh status`。录像落盘前需在监控台「存储设置」扫码登录阿里云盘或联通云盘。
+
+> 端口、镜像命名空间、AI 开关、切片时长等都在 `deploy/.env` 中；ZLM 的 hook 配置由 `zlm/config.ini.template` 自动生成，无需手工进容器改配置。
+
+### 本机演示（无摄像头）
+
+`deploy/docker-compose.demo.yml` 自带 PostgreSQL、Redis、ZLMediaKit（含 webassist 管理界面）和 open-ga，适合没有摄像头时先在本机看界面：
 
 ```bash
 cd deploy && docker compose -f docker-compose.demo.yml up -d --build
@@ -122,9 +155,10 @@ cd deploy && docker compose -f docker-compose.demo.yml up -d --build
 | `http://localhost:8082/webassist/?secret=ohsdemo-fixed-secret-2026` | ZLM 管理界面（流列表/WebRTC/代理/服务器配置） | secret 见 URL |
 | `http://localhost:18080/health` | 后端健康检查 | — |
 
-流管理页点「同步 ZLM 流」，测试流 `live/cam001` 会出现在实时预览中（testsrc2 彩条测试画面）。推送测试流由 `pusher` 服务完成，不需要时注释掉即可。
+演示编排不带测试流；有真实摄像头时，在 open-ga 管理面导入账号后可执行
+`OGA_CONTAINER=ohs-demo-oga ./oga-setup.sh setup <账号> <密码> <流名> <MAC>` 建流推流。无流时实时预览为空。
 
-演示编排里的 ZLM secret 固定为 `ohsdemo-fixed-secret-2026`（已写入 volume 的 config.ini）。生产环境请改成自己的随机密钥，并通过 `ZLM_SECRET` 配给后端。
+演示编排里的 ZLM secret 固定为 `ohsdemo-fixed-secret-2026`（已写入 volume 的 config.ini）。生产环境请改成自己的随机密钥，并使用上面的全流程部署。
 
 **ZLM 播放地址格式**：新版 ZLM 的 HTTP-FLV 后缀是 `.live.flv`（如 `/live/cam001.live.flv`），HLS 是 `/{app}/{stream}/hls.m3u8`，不是旧版的 `/live/cam001.flv`。后端 `PlayURL` 已按新版格式生成；容器内 API 地址用 `ZLM_API_URL`，浏览器播放地址用 `ZLM_PLAY_URL`。
 
@@ -206,7 +240,14 @@ backend/          Go 后端（API + Hook + 定时任务 + 恢复 + 探测工具�
   internal/restore/ 云盘历史数据恢复
 ai/               Python AI Worker
 web/              React 监控台（含数据恢复页）
-deploy/           Docker Compose 配置（单实例 + 本机演示）
+deploy/           Docker Compose 配置
+  docker-compose.full.yml  全流程部署（PG/Redis/ZLM/AI/open-ga/应用）
+  docker-compose.yml       外部依赖单实例部署
+  docker-compose.demo.yml  本机演示（无摄像头）
+  deploy.sh                全流程一键部署脚本
+  oga-setup.sh             摄像头建流/推流/状态脚本
+  .env.example             全流程配置模板
+  zlm/config.ini.template  ZLM 配置模板（部署时生成 config.ini）
 .github/workflows/ GitHub Actions（构建推送 Docker Hub）
 docs/             本文档
 ```

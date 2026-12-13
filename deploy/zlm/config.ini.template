@@ -1,0 +1,14 @@
+# ZLMediaKit 配置（由 deploy/deploy.sh 根据 deploy/.env 生成 config.ini）
+# 占位符 __ZLM_SECRET__ / __ZLM_HOOK_TOKEN__ 会在部署时替换
+# Hook 地址指向 compose 内的 vms-api 服务，端口为容器内部 8081
+
+[api]
+secret=__ZLM_SECRET__
+
+[hook]
+enable=1
+on_publish=http://vms-api:8081/index/hook/on_publish?token=__ZLM_HOOK_TOKEN__
+on_play=http://vms-api:8081/index/hook/on_play?token=__ZLM_HOOK_TOKEN__
+on_stream_changed=http://vms-api:8081/index/hook/on_stream_changed?token=__ZLM_HOOK_TOKEN__
+on_stream_none_reader=http://vms-api:8081/index/hook/on_stream_none_reader?token=__ZLM_HOOK_TOKEN__
+on_server_keepalive=http://vms-api:8081/index/hook/on_server_keepalive?token=__ZLM_HOOK_TOKEN__
