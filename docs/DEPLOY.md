@@ -139,6 +139,17 @@ cp .env.example .env
 
 > 端口、镜像命名空间、AI 开关、切片时长等都在 `deploy/.env` 中；ZLM 的 hook 配置由 `zlm/config.ini.template` 自动生成，无需手工进容器改配置。
 
+### 用源码修复版取流网关
+
+`wufei2019/open-ga:latest` 只在仓库打 `v*` 标签时由 CI 重建，`main` 上的修复不会自动进镜像。桥接的已知问题（`/refresh` 泄漏标签页与写入器、HLS 分片不从关键帧开始）已在 `wuben007/open-ga` 修复，用下面的脚本把源码叠加到基础镜像即可，无需重编 Go：
+
+```bash
+cd deploy/oga-patch && ./build.sh          # 默认取 main，可传 tag 或分支
+docker compose --env-file ../.env -f ../docker-compose.full.yml up -d --force-recreate oga
+```
+
+脚本会把镜像名写回 `deploy/.env` 的 `OGA_IMAGE`，之后正常 `./deploy.sh` 都会用它。验证是否生效：日志里出现 `编码注入成功 ... 目标 12fps / 关键帧 12 帧 / 1s 分片 [rVFC]`。
+
 ### 本机演示（无摄像头）
 
 `deploy/docker-compose.demo.yml` 自带 PostgreSQL、Redis、ZLMediaKit（含 webassist 管理界面）和 open-ga，适合没有摄像头时先在本机看界面：
@@ -246,6 +257,7 @@ deploy/           Docker Compose 配置
   docker-compose.demo.yml  本机演示（无摄像头）
   deploy.sh                全流程一键部署脚本
   oga-setup.sh             摄像头建流/推流/状态脚本
+  oga-patch/build.sh       用 open-ga 源码修复版构建取流网关镜像
   .env.example             全流程配置模板
   zlm/config.ini.template  ZLM 配置模板（部署时生成 config.ini）
 .github/workflows/ GitHub Actions（构建推送 Docker Hub）
