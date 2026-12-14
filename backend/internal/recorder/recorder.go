@@ -1,6 +1,7 @@
 package recorder
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"log"
@@ -8,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,14 +23,20 @@ import (
 	"vms/internal/zlm"
 )
 
-// Recorder 录像切片归档服务
-// 流程：ZLM HTTP-FLV -> ffmpeg 按 clip_duration_sec 切片 -> 本地缓存 -> 上传云盘 -> 建立索引 -> 事件关联
+// Recorder 录像归档服务
+//
+// 流程：
+//  1. ZLM HTTP-FLV -> ffmpeg 实时转码（左上角烧录时间戳）并按 clip_duration_sec 切成小片，
+//     小片只落本地缓存（缓冲突发故障，掉电最多丢一小段）。
+//  2. 合成器把连续小片无损拼接成一整段档案（默认 5 片 = 10 分钟），
+//     文件名用起始时间命名，如 前门_20261214_160000.mp4。
+//  3. 档案上传云盘 UploadDir/流名称/日期/，建立索引后删除本地小片。
 type Recorder struct {
 	cfg     *config.Config
 	db      *gorm.DB
 	adapter storage.Adapter
 	// adapterFn 动态获取当前存储适配器。扫码登录云盘成功后 factory 会重建，
-	// 录像器无需重启即可拿到新适配器开始录制。
+	// 录像器无需重启即可拿到新适配器开始归档。
 	adapterFn func() storage.Adapter
 	cache     *storage.LocalCache
 	zlm       *zlm.Client
@@ -37,7 +45,12 @@ type Recorder struct {
 	procs map[uuid.UUID]*exec.Cmd
 	// 文件稳定性检测：path -> {size, seenAt}
 	stable map[string]fileState
-	stop   chan struct{}
+	// 上传失败退避：archive path -> 下次重试时间
+	retry map[string]time.Time
+	// 错误日志节流（401 一次登录失效会牵连所有切片，避免刷屏）
+	lastErrAt  time.Time
+	lastErrMsg string
+	stop       chan struct{}
 }
 
 type fileState struct {
@@ -49,14 +62,12 @@ func New(cfg *config.Config, db *gorm.DB, adapter storage.Adapter, cache *storag
 	return &Recorder{
 		cfg: cfg, db: db, adapter: adapter, cache: cache, zlm: z,
 		procs: make(map[uuid.UUID]*exec.Cmd), stable: make(map[string]fileState),
-		stop: make(chan struct{}),
+		retry: make(map[string]time.Time), stop: make(chan struct{}),
 	}
 }
 
 // SetAdapterProvider 注入动态适配器提供者（通常指向 storage.Factory.Current）
-func (r *Recorder) SetAdapterProvider(fn func() storage.Adapter) {
-	r.adapterFn = fn
-}
+func (r *Recorder) SetAdapterProvider(fn func() storage.Adapter) { r.adapterFn = fn }
 
 // currentAdapter 返回当前可用的存储适配器；未配置云盘时为 nil
 func (r *Recorder) currentAdapter() storage.Adapter {
@@ -68,14 +79,20 @@ func (r *Recorder) currentAdapter() storage.Adapter {
 	return r.adapter
 }
 
-// Start 启动录制同步与切片处理循环
+// archiveRoot 合成档案的本地暂存目录（与切片目录分开，便于识别）
+func (r *Recorder) archiveRoot(streamID string) string {
+	dir := filepath.Join(r.cache.Root, ".archive", streamID)
+	_ = os.MkdirAll(dir, 0755)
+	return dir
+}
+
+// Start 启动录制同步、切片巡检与合成归档循环
 func (r *Recorder) Start() {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		log.Printf("recorder disabled: ffmpeg not found in PATH")
 		return
 	}
 	if r.currentAdapter() == nil {
-		// 不再直接退出：云盘凭据可能在运行期才扫码登录，循环里会实时取适配器。
 		log.Printf("recorder waiting: storage adapter not configured yet, will start after cloud login")
 	}
 	go func() {
@@ -91,6 +108,7 @@ func (r *Recorder) Start() {
 		}
 	}()
 	go func() {
+		// 巡检切片稳定性（只观察，不上传）
 		ticker := time.NewTicker(5 * time.Second)
 		defer ticker.Stop()
 		for {
@@ -98,7 +116,20 @@ func (r *Recorder) Start() {
 			case <-r.stop:
 				return
 			case <-ticker.C:
-				r.processSegments(context.Background())
+				r.trackSegments()
+			}
+		}
+	}()
+	go func() {
+		// 合成 + 上传 + 失败重试
+		ticker := time.NewTicker(20 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-r.stop:
+				return
+			case <-ticker.C:
+				r.composeAndArchive(context.Background())
 			}
 		}
 	}()
@@ -135,7 +166,6 @@ func (r *Recorder) syncRecordings() {
 	if err := r.db.Where("status = ? AND record_enabled = ?", "online", true).Find(&streams).Error; err != nil {
 		return
 	}
-	// 没有云盘后端时不要起 ffmpeg：切片只会在本地堆积、无法归档。
 	if r.currentAdapter() == nil {
 		streams = nil
 	}
@@ -154,7 +184,6 @@ func (r *Recorder) syncRecordings() {
 		}
 	}
 
-	// 停止不再需要的录制
 	r.mu.Lock()
 	for id, cmd := range r.procs {
 		if !want[id] {
@@ -167,7 +196,49 @@ func (r *Recorder) syncRecordings() {
 	r.mu.Unlock()
 }
 
-// startRecording 启动 ffmpeg 切片录制
+// timestampFilter 生成左上角时间戳滤镜。
+// 说明：ffmpeg 的 localtime 展开函数取的是「滤镜运行时」的系统时间，
+// 实时录制场景下与画面时间一致；因此时间戳在录制阶段烧录，合成阶段可直接 -c copy。
+func (r *Recorder) timestampFilter() string {
+	font := findFont()
+	if font == "" {
+		log.Printf("recorder: 未找到可用字体，跳过时间戳烧录")
+		return ""
+	}
+	// fontsize 用高度比例，兼容 640x360 与 1080p
+	return fmt.Sprintf(
+		"drawtext=fontfile=%s:text='%%{localtime}':x=w*0.012:y=h*0.02:fontsize=h/24:"+
+			"fontcolor=white:box=1:boxcolor=black@0.45:boxborderw=6:shadowx=1:shadowy=1",
+		font,
+	)
+}
+
+var fontCandidates = []string{
+	"/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+	"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+	"/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+	"C:/Windows/Fonts/consola.ttf",
+	"C:/Windows/Fonts/arial.ttf",
+}
+
+// fps 录像输出帧率，默认 8（源流实际 5~8fps）
+func (r *Recorder) fps() int {
+	if r.cfg.Storage.RecordFPS > 0 {
+		return r.cfg.Storage.RecordFPS
+	}
+	return 8
+}
+
+func findFont() string {
+	for _, p := range fontCandidates {
+		if storage.FileExists(p) {
+			return p
+		}
+	}
+	return ""
+}
+
+// startRecording 启动 ffmpeg：实时转码 + 烧录时间戳 + 切片
 func (r *Recorder) startRecording(s model.Stream) {
 	clipSec := s.ClipDurationSec
 	if clipSec <= 0 {
@@ -181,21 +252,40 @@ func (r *Recorder) startRecording(s model.Stream) {
 	// ffmpeg 跑在服务端，必须用容器内可解析的绝对地址；
 	// 浏览器侧的 ZLM_PLAY_URL 可能是同源相对路径（/zlm），不能给它用。
 	flvURL := r.zlm.PlayURLInternal(s.App, s.StreamID, "flv")
-	// 文件名带时间戳，便于扁平云盘目录下识别归属
-	pattern := filepath.Join(dir, fmt.Sprintf("%s_%%Y%%m%%d_%%H%%M%%S.mp4", s.StreamID))
+	// 小片：{streamID}_YYYYMMDD_HHMMSS_seg.mp4（_seg 后缀只用于本地，不上云）
+	pattern := filepath.Join(dir, fmt.Sprintf("%s_%%Y%%m%%d_%%H%%M%%S_seg.mp4", s.StreamID))
 
-	args := []string{
-		"-y", "-loglevel", "error",
-		"-i", flvURL,
-		"-c", "copy",
+	args := []string{"-y", "-loglevel", "error", "-i", flvURL}
+	if r.cfg.Storage.BurnTimestamp {
+		preset := r.cfg.Storage.EncodePreset
+		if preset == "" {
+			preset = "veryfast"
+		}
+		if vf := r.timestampFilter(); vf != "" {
+			args = append(args, "-vf", vf)
+		}
+		args = append(args,
+			// 源流是 ~5-8fps 的 VFR，且时间戳基准异常（1/1000）。默认 cfr 会让
+			// ffmpeg 疯狂补帧（实测 20 秒 3675 帧、11Mbps），passthrough 又会在
+			// 时间戳跳变时解出花屏。强制 8fps CFR 最稳，体积也接近源流。
+			"-r", strconv.Itoa(r.fps()),
+			"-c:v", "libx264", "-preset", preset, "-tune", "zerolatency",
+			"-crf", "24", "-maxrate", "1200k", "-bufsize", "2400k",
+			"-pix_fmt", "yuv420p", "-g", "16",
+			"-c:a", "aac", "-b:a", "64k", "-ac", "1",
+		)
+	} else {
+		args = append(args, "-c", "copy")
+	}
+	args = append(args,
 		"-f", "segment",
-		"-segment_time", fmt.Sprintf("%d", clipSec),
+		"-segment_time", strconv.Itoa(clipSec),
 		"-reset_timestamps", "1",
 		"-strftime", "1",
 		pattern,
-	}
+	)
 	cmd := exec.Command("ffmpeg", args...)
-	// 不让 ffmpeg 继承 stdout，避免 daemon 卡住
+	// 不让 ffmpeg 继承 stdout/stderr，避免 daemon 卡住；崩溃原因看系统日志即可
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 
@@ -210,7 +300,7 @@ func (r *Recorder) startRecording(s model.Stream) {
 		r.mu.Unlock()
 		return
 	}
-	log.Printf("recording started: %s/%s (clip=%ds)", s.App, s.StreamID, clipSec)
+	log.Printf("recording started: %s/%s (seg=%ds, burn_ts=%v)", s.App, s.StreamID, clipSec, r.cfg.Storage.BurnTimestamp)
 
 	go func() {
 		_ = cmd.Wait()
@@ -221,172 +311,413 @@ func (r *Recorder) startRecording(s model.Stream) {
 	}()
 }
 
-// processSegments 扫描本地缓存中的 mp4 切片，稳定后上传云盘并建索引
-func (r *Recorder) processSegments(ctx context.Context) {
-	if r.currentAdapter() == nil {
-		return
-	}
-	root := r.cache.Root
-	_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+// segment 本地小片
+type segment struct {
+	path  string
+	start time.Time
+	size  int64
+	mod   time.Time
+}
+
+// trackSegments 记录切片稳定性（连续两轮大小不变视为写完），只做观察不做上传
+func (r *Recorder) trackSegments() {
+	_ = filepath.Walk(r.cache.Root, func(path string, info os.FileInfo, err error) error {
 		if err != nil || info.IsDir() {
 			return nil
 		}
-		ext := strings.ToLower(filepath.Ext(path))
-		if ext != ".mp4" {
+		if !strings.HasSuffix(strings.ToLower(path), "_seg.mp4") {
 			return nil
 		}
-
-		// 文件稳定性：连续两轮大小不变才处理
 		st, ok := r.stable[path]
 		if !ok || st.size != info.Size() {
 			r.stable[path] = fileState{size: info.Size(), seenAt: time.Now()}
 			return nil
 		}
-		if time.Since(st.seenAt) < 8*time.Second {
-			return nil
-		}
-
-		// 已索引的切片跳过
-		var count int64
-		r.db.Model(&model.Clip{}).Where("local_path = ?", path).Count(&count)
-		if count > 0 {
-			return nil
-		}
-
-		if err := r.indexSegment(ctx, path, info); err != nil {
-			log.Printf("index segment %s failed: %v", path, err)
-		}
-		delete(r.stable, path)
 		return nil
 	})
 }
 
-// indexSegment 上传单个切片并创建索引
-func (r *Recorder) indexSegment(ctx context.Context, path string, info os.FileInfo) error {
-	// 从文件名解析流 ID 与时间：{streamID}_YYYYMMDD_HHMMSS.mp4
-	name := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
-	parts := strings.Split(name, "_")
-	if len(parts) < 3 {
-		return fmt.Errorf("unexpected segment name: %s", name)
-	}
-	streamKey := strings.Join(parts[:len(parts)-2], "_")
-	timeStr := strings.Join(parts[len(parts)-2:], "_")
-	startTime, err := time.ParseInLocation("20060102_150405", timeStr, time.Local)
+// loadSegments 扫描某个流目录下已稳定的切片，按时间升序返回
+func (r *Recorder) loadSegments(streamID string, minAge time.Duration) []segment {
+	dir := filepath.Join(r.cache.Root, streamID)
+	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return fmt.Errorf("parse segment time: %w", err)
+		return nil
 	}
-
-	var stream model.Stream
-	if err := r.db.Where("stream_id = ?", streamKey).First(&stream).Error; err != nil {
-		return fmt.Errorf("stream not found: %s", streamKey)
+	prefix := streamID + "_"
+	out := make([]segment, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), "_seg.mp4") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if time.Since(info.ModTime()) < minAge {
+			continue
+		}
+		// 稳定性：大小两轮一致
+		if st, ok := r.stable[filepath.Join(dir, e.Name())]; !ok || st.size != info.Size() {
+			continue
+		}
+		base := strings.TrimSuffix(e.Name(), ".mp4")
+		base = strings.TrimSuffix(base, "_seg")
+		if !strings.HasPrefix(base, prefix) {
+			continue
+		}
+		ts := base[len(prefix):]
+		start, err := time.ParseInLocation("20060102_150405", ts, time.Local)
+		if err != nil {
+			continue
+		}
+		out = append(out, segment{path: filepath.Join(dir, e.Name()), start: start, size: info.Size(), mod: info.ModTime()})
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].start.Before(out[j].start) })
+	return out
+}
 
-	remoteDir := fmt.Sprintf("%s/%s", stream.StreamID, startTime.Format("20060102"))
+// composeAndArchive 把连续小片合成整段档案并上传
+func (r *Recorder) composeAndArchive(ctx context.Context) {
 	ad := r.currentAdapter()
 	if ad == nil {
-		return fmt.Errorf("storage adapter not ready")
+		return
 	}
-	obj, err := ad.Upload(ctx, path, remoteDir)
-	if err != nil {
-		return fmt.Errorf("upload segment: %w", err)
+	// 1. 先重试之前上传失败的档案
+	r.retryPendingUploads(ctx, ad)
+
+	var streams []model.Stream
+	if err := r.db.Find(&streams).Error; err != nil {
+		return
+	}
+	clipSec := r.cfg.Storage.ClipDurationSec
+	if clipSec <= 0 {
+		clipSec = 120
+	}
+	want := r.cfg.Storage.ArchiveSegments
+	if want <= 0 {
+		want = 5
+	}
+	maxGap := time.Duration(float64(clipSec)*1.8) * time.Second
+
+	for _, s := range streams {
+		segs := r.loadSegments(s.StreamID, 12*time.Second)
+		if len(segs) == 0 {
+			continue
+		}
+		// 连续分组
+		groups := make([][]segment, 0, 1)
+		cur := []segment{segs[0]}
+		for i := 1; i < len(segs); i++ {
+			if segs[i].start.Sub(cur[len(cur)-1].start) <= maxGap {
+				cur = append(cur, segs[i])
+			} else {
+				groups = append(groups, cur)
+				cur = []segment{segs[i]}
+			}
+		}
+		groups = append(groups, cur)
+
+		for _, g := range groups {
+			// 满 N 片立即归档；不足 N 片时，等「最后一片已经结束 90 秒」再归档（断流/收工）
+			ready := len(g) >= want
+			if !ready {
+				last := g[len(g)-1]
+				end := last.start.Add(time.Duration(clipSec) * time.Second)
+				ready = time.Since(end) > 90*time.Second
+			}
+			if !ready {
+				continue
+			}
+			take := want
+			if len(g) < take {
+				take = len(g)
+			}
+			if err := r.archive(ctx, ad, s, g[:take], clipSec); err != nil {
+				log.Printf("archive %s failed: %v", s.StreamID, err)
+			}
+		}
+	}
+}
+
+// archive 合成一个档案 -> 建索引 -> 上传 -> 清理小片
+func (r *Recorder) archive(ctx context.Context, ad storage.Adapter, s model.Stream, segs []segment, clipSec int) error {
+	start := segs[0].start
+	// 用最后一片的结束时间作为档案结束（近似，ffprobe 后再校正）
+	end := segs[len(segs)-1].start.Add(time.Duration(clipSec) * time.Second)
+
+	safeName := storage.SafeCloudName(s.Name, s.StreamID)
+	// 文件名用具体时间：前门_20261214_160000.mp4
+	fileName := fmt.Sprintf("%s_%s.mp4", safeName, start.Format("20060102_150405"))
+	outPath := filepath.Join(r.archiveRoot(s.StreamID), fileName)
+
+	// 已存在同名档案（上次合成成功后没来得及清理）直接复用
+	if !storage.FileExists(outPath) {
+		if err := r.concat(segs, outPath); err != nil {
+			return fmt.Errorf("concat: %w", err)
+		}
 	}
 
-	duration := stream.ClipDurationSec
-	if duration <= 0 {
-		duration = r.cfg.Storage.ClipDurationSec
+	if dur := probeDuration(outPath); dur > 0 {
+		end = start.Add(time.Duration(dur * float64(time.Second)))
 	}
-	endTime := startTime.Add(time.Duration(duration) * time.Second)
+	durationSec := int(end.Sub(start).Seconds())
+	if durationSec <= 0 {
+		durationSec = clipSec * len(segs)
+	}
 
-	// 生成并上传缩略帧 + 逐帧雪碧图
-	snapURL := r.makeSnapshot(ctx, path, stream, startTime)
-	sprite := r.makeSprite(ctx, path, stream, startTime, duration)
-
-	retain := int64(stream.RetentionDays)
+	retain := int64(s.RetentionDays)
 	if retain <= 0 {
 		retain = 30
 	}
-
+	// 先落一条 uploading 记录：上传失败时下轮可直接用 LocalPath 重试
 	clip := model.Clip{
-		StreamID: stream.ID, StartTime: startTime, EndTime: endTime,
-		DurationSec: duration, CloudFileID: obj.FileID, CloudPath: obj.Path,
-		LocalPath: path, SizeBytes: info.Size(), Status: "ready",
-		RetainUntil: time.Now().AddDate(0, 0, int(retain)), SnapURL: snapURL,
-		SpriteURL: sprite.FileID, SpriteFrames: sprite.Frames, SpriteCols: sprite.Cols,
-		SpriteFrameW: sprite.FrameW, SpriteFrameH: sprite.FrameH, SpriteInterval: sprite.Interval,
+		StreamID: s.ID, StartTime: start, EndTime: end, DurationSec: durationSec,
+		LocalPath: outPath, Status: "uploading", SegmentCount: len(segs),
+		Title:       fmt.Sprintf("%s %s", s.Name, start.Format("2006-01-02 15:04:05")),
+		RetainUntil: time.Now().AddDate(0, 0, int(retain)),
 	}
 	if err := r.db.Create(&clip).Error; err != nil {
 		return err
 	}
-	log.Printf("clip indexed: %s %s -> %s", stream.Name, startTime.Format("15:04:05"), obj.FileID)
+	// 记录组成该档案的小片路径，成功归档后按此清理
+	if err := writeSidecar(outPath, segs); err != nil {
+		log.Printf("write sidecar failed: %v", err)
+	}
+	return r.uploadArchive(ctx, ad, &clip, s)
+}
+
+// retryPendingUploads 重试上传中的档案
+func (r *Recorder) retryPendingUploads(ctx context.Context, ad storage.Adapter) {
+	var clips []model.Clip
+	if err := r.db.Where("status = ?", "uploading").Order("created_at asc").Limit(20).Find(&clips).Error; err != nil {
+		return
+	}
+	for i := range clips {
+		clip := &clips[i]
+		if clip.LocalPath == "" || !storage.FileExists(clip.LocalPath) {
+			continue
+		}
+		if next, ok := r.retry[clip.LocalPath]; ok && time.Now().Before(next) {
+			continue
+		}
+		var s model.Stream
+		if err := r.db.Where("id = ?", clip.StreamID).First(&s).Error; err != nil {
+			continue
+		}
+		if err := r.uploadArchive(ctx, ad, clip, s); err != nil {
+			// 指数退避，最多 10 分钟一次
+			delay := 30 * time.Second
+			if clip.CreatedAt.Add(time.Hour).Before(time.Now()) {
+				delay = 10 * time.Minute
+			}
+			r.retry[clip.LocalPath] = time.Now().Add(delay)
+			r.logThrottled(fmt.Sprintf("archive upload retry later: %v", err))
+		}
+	}
+}
+
+// uploadArchive 上传档案（含缩略图/雪碧图）并更新索引
+func (r *Recorder) uploadArchive(ctx context.Context, ad storage.Adapter, clip *model.Clip, s model.Stream) error {
+	safeName := storage.SafeCloudName(s.Name, s.StreamID)
+	dateDir := clip.StartTime.Format("2006-01-02")
+	remoteDir := filepath.ToSlash(filepath.Join(safeName, dateDir))
+
+	obj, err := ad.Upload(ctx, clip.LocalPath, remoteDir)
+	if err != nil {
+		return fmt.Errorf("upload segment: %w", err)
+	}
+
+	base := strings.TrimSuffix(filepath.Base(clip.LocalPath), filepath.Ext(clip.LocalPath))
+	snapURL := r.uploadArtifact(ctx, ad, clip.LocalPath, base, "snap", remoteDir)
+	sprite := r.uploadSprite(ctx, ad, clip.LocalPath, base, remoteDir, clip.DurationSec)
+
+	updates := map[string]interface{}{
+		"cloud_file_id": obj.FileID,
+		"cloud_path":    obj.Path,
+		"status":        "ready",
+		"snap_url":      snapURL,
+		"sprite_url":    sprite.FileID,
+		"sprite_frames": sprite.Frames,
+		"sprite_cols":   sprite.Cols,
+		"sprite_frame_w": sprite.FrameW,
+		"sprite_frame_h": sprite.FrameH,
+		"sprite_interval": sprite.Interval,
+		"size_bytes":    fileSize(clip.LocalPath),
+	}
+	if err := r.db.Model(clip).Updates(updates).Error; err != nil {
+		return err
+	}
+	log.Printf("archive indexed: %s %s ~ %s (%d segs, %.1f MB) -> %s",
+		s.Name, clip.StartTime.Format("15:04:05"), clip.EndTime.Format("15:04:05"),
+		clip.SegmentCount, float64(fileSize(clip.LocalPath))/1024/1024, obj.Path)
+
+	// 清理本地小片与 sidecar，保留合成档案作本地热缓存（缓存 LRU 会淘汰）
+	for _, p := range readSidecar(clip.LocalPath) {
+		_ = os.Remove(p)
+		delete(r.stable, p)
+	}
+	_ = os.Remove(sidecarPath(clip.LocalPath))
+	delete(r.retry, clip.LocalPath)
 	return nil
 }
 
-// makeSnapshot 从切片第一秒抽帧并上传云盘
-func (r *Recorder) makeSnapshot(ctx context.Context, clipPath string, stream model.Stream, at time.Time) string {
-	dir := r.cache.EnsureDir(stream.StreamID)
-	snapPath := filepath.Join(dir, strings.TrimSuffix(filepath.Base(clipPath), ".mp4")+"_snap.jpg")
-	cmd := exec.Command("ffmpeg", "-y", "-loglevel", "error", "-ss", "1", "-i", clipPath, "-frames:v", "1", snapPath)
-	if err := cmd.Run(); err != nil {
-		return ""
-	}
-	ad := r.currentAdapter()
-	if ad == nil {
-		return ""
-	}
-	obj, err := ad.Upload(ctx, snapPath, fmt.Sprintf("%s/%s/snap", stream.StreamID, at.Format("20060102")))
+// concat 无损拼接小片（统一 ffmpeg 参数，直接 -c copy）
+func (r *Recorder) concat(segs []segment, out string) error {
+	listPath := out + ".txt"
+	f, err := os.Create(listPath)
 	if err != nil {
+		return err
+	}
+	w := bufio.NewWriter(f)
+	for _, s := range segs {
+		// concat demuxer 的 file 指令：单引号内的路径需转义单引号
+		p := strings.ReplaceAll(s.path, "'", `'\''`)
+		_, _ = fmt.Fprintf(w, "file '%s'\n", p)
+	}
+	_ = w.Flush()
+	_ = f.Close()
+	defer os.Remove(listPath)
+
+	args := []string{"-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", listPath,
+		"-c", "copy", "-movflags", "+faststart", out}
+	if err := exec.Command("ffmpeg", args...).Run(); err != nil {
+		// 参数不完全一致（如码率/分辨率变化）时退化为重编码
+		log.Printf("concat copy failed (%v), fallback to re-encode", err)
+		_ = os.Remove(out)
+		args = []string{"-y", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", listPath,
+			"-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p",
+			"-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart", out}
+		if err2 := exec.Command("ffmpeg", args...).Run(); err2 != nil {
+			return fmt.Errorf("%v / re-encode: %w", err, err2)
+		}
+	}
+	return nil
+}
+
+// uploadArtifact 抽帧并上传（snap）
+func (r *Recorder) uploadArtifact(ctx context.Context, ad storage.Adapter, clipPath, base, kind, remoteDir string) string {
+	dir := filepath.Dir(clipPath)
+	snapPath := filepath.Join(dir, base+"_"+kind+".jpg")
+	args := []string{"-y", "-loglevel", "error", "-ss", "1", "-i", clipPath, "-frames:v", "1", snapPath}
+	if !storage.FileExists(snapPath) {
+		if err := exec.Command("ffmpeg", args...).Run(); err != nil {
+			return ""
+		}
+	}
+	obj, err := ad.Upload(ctx, snapPath, filepath.ToSlash(filepath.Join(remoteDir, kind)))
+	if err != nil {
+		r.logThrottled(fmt.Sprintf("upload %s failed: %v", kind, err))
 		return ""
 	}
+	_ = os.Remove(snapPath)
 	return obj.FileID
 }
 
 // spriteInfo 雪碧图参数（前端据此计算 background-position）
 type spriteInfo struct {
 	FileID   string
-	Frames   int     // 实际帧数
-	Cols     int     // 列数
-	FrameW   int     // 单帧宽 px
-	FrameH   int     // 单帧高 px
-	Interval float64 // 每帧间隔秒
+	Frames   int
+	Cols     int
+	FrameW   int
+	FrameH   int
+	Interval float64
 }
 
-// makeSprite 生成逐帧雪碧图：把切片均分为 12 帧，缩放到 160x90，拼成 4x3 网格。
-// 前端根据 hover 时间点 t：frameIndex = floor(t / interval)，col = idx % 4，row = idx / 4，
-// 用 background-position: -(col*160)px -(row*90)px 裁出对应帧。
-func (r *Recorder) makeSprite(ctx context.Context, clipPath string, stream model.Stream, at time.Time, duration int) spriteInfo {
-	const cols, rows, frameW, frameH = 4, 3, 160, 90
-	frames := cols * rows // 12
+// uploadSprite 生成并上传逐帧雪碧图：5x4 = 20 帧，覆盖整段档案
+func (r *Recorder) uploadSprite(ctx context.Context, ad storage.Adapter, clipPath, base, remoteDir string, durationSec int) spriteInfo {
+	const cols, rows, frameW, frameH = 5, 4, 160, 90
+	frames := cols * rows
 	info := spriteInfo{Cols: cols, FrameW: frameW, FrameH: frameH, Frames: frames}
-	if duration <= 0 {
-		duration = 120
+	if durationSec <= 0 {
+		durationSec = 120
 	}
-	info.Interval = float64(duration) / float64(frames)
+	info.Interval = float64(durationSec) / float64(frames)
 
-	dir := r.cache.EnsureDir(stream.StreamID)
-	spritePath := filepath.Join(dir, strings.TrimSuffix(filepath.Base(clipPath), ".mp4")+"_sprite.jpg")
-	// fps=1/interval 按间隔抽帧；scale 保持比例缩放到框内；tile 拼网格
+	spritePath := filepath.Join(filepath.Dir(clipPath), base+"_sprite.jpg")
 	vf := fmt.Sprintf("fps=1/%.4f,scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,tile=%dx%d",
 		info.Interval, frameW, frameH, frameW, frameH, cols, rows)
-	cmd := exec.Command("ffmpeg", "-y", "-loglevel", "error", "-i", clipPath,
-		"-vf", vf, "-frames:v", "1", "-q:v", "5", spritePath)
-	if err := cmd.Run(); err != nil {
-		log.Printf("make sprite failed for %s: %v", clipPath, err)
-		return info
+	if !storage.FileExists(spritePath) {
+		cmd := exec.Command("ffmpeg", "-y", "-loglevel", "error", "-i", clipPath,
+			"-vf", vf, "-frames:v", "1", "-q:v", "5", spritePath)
+		if err := cmd.Run(); err != nil {
+			log.Printf("make sprite failed for %s: %v", clipPath, err)
+			// 至少让前端有个占位：退回单帧
+			return info
+		}
 	}
-	ad := r.currentAdapter()
-	if ad == nil {
-		return info
-	}
-	obj, err := ad.Upload(ctx, spritePath, fmt.Sprintf("%s/%s/sprite", stream.StreamID, at.Format("20060102")))
+	obj, err := ad.Upload(ctx, spritePath, filepath.ToSlash(filepath.Join(remoteDir, "sprite")))
 	if err != nil {
-		log.Printf("upload sprite failed: %v", err)
+		r.logThrottled(fmt.Sprintf("upload sprite failed: %v", err))
 		return info
 	}
+	_ = os.Remove(spritePath)
 	info.FileID = obj.FileID
 	return info
 }
 
-// associateEvents 将未关联的 AI 事件按时间落到对应切片
+// logThrottled 相同错误 3 分钟内只打一条日志（令牌失效时避免刷屏）
+func (r *Recorder) logThrottled(msg string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if msg == r.lastErrMsg && time.Since(r.lastErrAt) < 3*time.Minute {
+		return
+	}
+	r.lastErrMsg, r.lastErrAt = msg, time.Now()
+	log.Print(msg)
+}
+
+func sidecarPath(p string) string { return p + ".segs" }
+
+func writeSidecar(out string, segs []segment) error {
+	return os.WriteFile(sidecarPath(out), []byte(strings.Join(pathsOf(segs), "\n")), 0644)
+}
+
+func readSidecar(out string) []string {
+	raw, err := os.ReadFile(sidecarPath(out))
+	if err != nil {
+		return nil
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	out2 := make([]string, 0, len(lines))
+	for _, l := range lines {
+		if strings.TrimSpace(l) != "" {
+			out2 = append(out2, l)
+		}
+	}
+	return out2
+}
+
+func pathsOf(segs []segment) []string {
+	out := make([]string, len(segs))
+	for i, s := range segs {
+		out[i] = s.path
+	}
+	return out
+}
+
+func fileSize(p string) int64 {
+	if st, err := os.Stat(p); err == nil {
+		return st.Size()
+	}
+	return 0
+}
+
+// probeDuration 用 ffprobe 读取时长（秒）
+func probeDuration(path string) float64 {
+	out, err := exec.Command("ffprobe", "-v", "error", "-show_entries", "format=duration",
+		"-of", "default=nw=1:nk=1", path).Output()
+	if err != nil {
+		return 0
+	}
+	d, err := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
+	if err != nil {
+		return 0
+	}
+	return d
+}
+
+// associateEvents 将未关联的 AI 事件按时间落到对应档案
 func (r *Recorder) associateEvents(ctx context.Context) {
 	var events []model.AIEvent
 	if err := r.db.Where("clip_id = ? OR clip_id = ?", uuid.Nil, "00000000-0000-0000-0000-000000000000").Limit(500).Find(&events).Error; err != nil {
@@ -406,7 +737,6 @@ func (r *Recorder) associateEvents(ctx context.Context) {
 		r.db.Model(&model.Alert{}).Where("event_id = ?", ev.ID).Updates(map[string]interface{}{
 			"clip_id": clip.ID, "clip_offset": offset,
 		})
-		// 告警切片标记并延长保留期（独立策略，不受普通录像天数限制）
 		var stream model.Stream
 		if r.db.Where("id = ?", ev.StreamID).First(&stream).Error == nil {
 			alertRetain := int64(stream.AlertRetentionDays)
@@ -478,9 +808,4 @@ func parseHM(s string) (int, error) {
 		return 0, err
 	}
 	return h*60 + m, nil
-}
-
-// SortObjectInfos 按时间排序云盘对象（供回源检索使用）
-func SortObjectInfos(items []storage.ObjectInfo) {
-	sort.Slice(items, func(i, j int) bool { return items[i].ModTime.Before(items[j].ModTime) })
 }

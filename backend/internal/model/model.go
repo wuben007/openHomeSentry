@@ -113,7 +113,10 @@ type Clip struct {
 	SizeBytes   int64     `json:"size_bytes"`
 	Status      string    `gorm:"size:16;default:uploading" json:"status"` // uploading | ready | expired | deleted
 	IsAlert     bool      `gorm:"default:false;index" json:"is_alert"`
-	RetainUntil time.Time `gorm:"index" json:"retain_until"`
+	// SegmentCount 该档案由多少个本地切片合成（切片仅作录制缓冲，云盘只存合成后的整段）
+	SegmentCount int       `gorm:"default:1" json:"segment_count"`
+	Title        string    `gorm:"size:256" json:"title"` // 档案标题（如「前门 2026-12-14 16:00」）
+	RetainUntil  time.Time `gorm:"index" json:"retain_until"`
 	SnapURL     string    `gorm:"size:512" json:"snap_url"` // 单帧缩略图云盘路径
 	// 逐帧缩略图（雪碧图）：把切片均分为 N 帧拼成网格，供时间条拖动时预览
 	SpriteURL      string  `gorm:"size:512" json:"sprite_url"`      // 雪碧图云盘 fileId
@@ -182,6 +185,7 @@ type StorageCredential struct {
 	RefreshToken string    `gorm:"size:2048" json:"-"`                           // refresh_token（不对外暴露）
 	DriveID      string    `gorm:"size:128" json:"drive_id"`                     // 阿里云盘 driveId
 	RootDirID    string    `gorm:"size:128" json:"root_dir_id"`                  // 根目录 fileId
+	UploadDir    string    `gorm:"size:512;default:''" json:"upload_dir"`        // 上传目录（相对根，如 HomeSentry）
 	Extra        string    `gorm:"type:jsonb" json:"-"`                          // 扩展信息 JSON
 	Active       bool      `gorm:"default:false;index" json:"active"`            // 当前激活的后端
 	TokenExpires time.Time `json:"token_expires"`                                // access_token 过期时间

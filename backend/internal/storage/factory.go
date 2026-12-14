@@ -66,9 +66,16 @@ func (f *Factory) build(ctx context.Context) (Adapter, string) {
 			switch provider {
 			case "aliyun":
 				adapter := NewAliyunAdapter(cred.AccessToken, cred.RefreshToken, cred.DriveID, cred.RootDirID)
+				adapter.SetUploadDir(cred.UploadDir)
 				adapter.SetTokenCallback(func(access, refresh, driveID string, expires time.Time) {
 					if f.tokenSaver != nil {
 						f.tokenSaver("aliyun", access, refresh, driveID, expires)
+					}
+				})
+				adapter.SetStatusCallback(func(status, msg string) {
+					if f.db != nil {
+						f.db.Model(&model.StorageCredential{}).Where("provider = ?", "aliyun").
+							Updates(map[string]interface{}{"status": status, "status_msg": msg})
 					}
 				})
 				// 启动时若 token 过期，主动刷新一次
@@ -79,16 +86,18 @@ func (f *Factory) build(ctx context.Context) (Adapter, string) {
 				}
 				return adapter, "aliyun"
 			case "wopan":
-				return NewWoPanAdapter(cred.AccessToken, cred.RefreshToken, "", cred.RootDirID), "wopan"
+				return NewWoPanAdapter(cred.AccessToken, cred.RefreshToken, "", cred.RootDirID).SetUploadDir(cred.UploadDir), "wopan"
 			}
 		}
 	}
 	// 回退环境变量
 	if f.cfg.Storage.Driver == "aliyun" && f.cfg.Aliyun.AccessToken != "" {
-		return NewAliyunAdapter(f.cfg.Aliyun.AccessToken, f.cfg.Aliyun.RefreshToken, f.cfg.Aliyun.DriveID, f.cfg.Aliyun.RootDirID), "aliyun"
+		return NewAliyunAdapter(f.cfg.Aliyun.AccessToken, f.cfg.Aliyun.RefreshToken, f.cfg.Aliyun.DriveID, f.cfg.Aliyun.RootDirID).
+			SetUploadDir(f.cfg.Aliyun.UploadDir), "aliyun"
 	}
 	if f.cfg.Storage.Driver == "wopan" && f.cfg.WoPan.AccessToken != "" {
-		return NewWoPanAdapter(f.cfg.WoPan.AccessToken, f.cfg.WoPan.RefreshToken, f.cfg.WoPan.FamilyID, f.cfg.WoPan.RootDirID), "wopan"
+		return NewWoPanAdapter(f.cfg.WoPan.AccessToken, f.cfg.WoPan.RefreshToken, f.cfg.WoPan.FamilyID, f.cfg.WoPan.RootDirID).
+			SetUploadDir(f.cfg.WoPan.UploadDir), "wopan"
 	}
 	return nil, "local"
 }

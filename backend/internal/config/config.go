@@ -59,6 +59,17 @@ type StorageConfig struct {
 	LocalCache      string
 	CacheMaxGB      int
 	ClipDurationSec int
+	// ArchiveSegments 合成一个云盘档案需要多少个切片（默认 5：120s × 5 = 10 分钟一段）
+	ArchiveSegments int
+	// BurnTimestamp 是否在录像画面左上角烧录时间戳（重新编码，CPU 占用略增）
+	BurnTimestamp bool
+	// EncodePreset x264 预设：ultrafast 最省 CPU，veryfast 体积更小
+	EncodePreset string
+	// RecordFPS 恒定帧率（源流是 ~5-8fps 的 VFR，强制 CFR 可避免时间戳跳变
+	// 导致的解码错乱；0 表示保持 passthrough）
+	RecordFPS int
+	// ArchiveMinSec 合成档案的最短时长（秒），不足时按「流已停止」逻辑尽快归档
+	ArchiveMinSec int
 }
 
 type WoPanConfig struct {
@@ -66,6 +77,7 @@ type WoPanConfig struct {
 	RefreshToken string
 	FamilyID     string
 	RootDirID    string
+	UploadDir    string
 }
 
 type AliyunConfig struct {
@@ -73,6 +85,7 @@ type AliyunConfig struct {
 	RefreshToken string
 	DriveID      string
 	RootDirID    string
+	UploadDir    string
 }
 
 type AIConfig struct {
@@ -106,14 +119,21 @@ func Load() (*Config, error) {
 		Storage: StorageConfig{
 			Driver: env("STORAGE_DRIVER", "wopan"), LocalCache: env("STORAGE_LOCAL_CACHE", "./data/cache"),
 			CacheMaxGB: envInt("STORAGE_CACHE_MAX_GB", 20), ClipDurationSec: envInt("CLIP_DURATION_SECONDS", 120),
+			ArchiveSegments: envInt("RECORD_ARCHIVE_SEGMENTS", 5),
+			BurnTimestamp:   envBool("RECORD_BURN_TIMESTAMP", true),
+			EncodePreset:    env("RECORD_ENCODE_PRESET", "veryfast"),
+			RecordFPS:       envInt("RECORD_FPS", 8),
+			ArchiveMinSec:   envInt("RECORD_ARCHIVE_MIN_SECONDS", 600),
 		},
 		WoPan: WoPanConfig{
 			AccessToken: env("WOPAN_ACCESS_TOKEN", ""), RefreshToken: env("WOPAN_REFRESH_TOKEN", ""),
 			FamilyID: env("WOPAN_FAMILY_ID", ""), RootDirID: env("WOPAN_ROOT_DIR_ID", "0"),
+			UploadDir: env("WOPAN_UPLOAD_DIR", "HomeSentry"),
 		},
 		Aliyun: AliyunConfig{
 			AccessToken: env("ALIYUN_ACCESS_TOKEN", ""), RefreshToken: env("ALIYUN_REFRESH_TOKEN", ""),
 			DriveID: env("ALIYUN_DRIVE_ID", ""), RootDirID: env("ALIYUN_ROOT_DIR_ID", "root"),
+			UploadDir: env("ALIYUN_UPLOAD_DIR", "HomeSentry"),
 		},
 		AI: AIConfig{
 			WorkerURL: env("AI_WORKER_URL", "http://127.0.0.1:8000"), Enabled: envBool("AI_ENABLED", true),

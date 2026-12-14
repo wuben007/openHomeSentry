@@ -64,6 +64,10 @@ export interface Clip {
   sprite_frame_w: number
   sprite_frame_h: number
   sprite_interval: number
+  // 归档信息
+  cloud_path?: string
+  segment_count?: number
+  title?: string
 }
 
 export interface Alert {
@@ -116,6 +120,7 @@ export interface StorageProvider {
   status?: string
   status_msg?: string
   token_expires?: string | null
+  upload_dir?: string
 }
 
 export interface QRCodeResult {

@@ -18,6 +18,7 @@ import (
 	"gorm.io/gorm"
 
 	"vms/internal/model"
+	"vms/internal/storage"
 )
 
 // Manager 云盘扫码登录管理
@@ -351,6 +352,10 @@ func (m *Manager) saveCredential(ctx context.Context, provider, displayName, acc
 	if cred.RootDirID == "" && provider == "aliyun" {
 		cred.RootDirID = "root"
 	}
+	// 上传目录：首次登录给一个默认值，避免录像散落在云盘根目录
+	if strings.TrimSpace(cred.UploadDir) == "" {
+		cred.UploadDir = storage.NormalizeUploadDir("", "HomeSentry")
+	}
 	cred.TokenExpires = expires
 	cred.LastSyncAt = time.Now()
 	cred.Status = "ok"
@@ -363,6 +368,20 @@ func (m *Manager) saveCredential(ctx context.Context, provider, displayName, acc
 		return nil, err
 	}
 	return &cred, nil
+}
+
+// SetUploadDir 设置云盘上传目录（录像归档根目录）
+func (m *Manager) SetUploadDir(ctx context.Context, provider, dir string) error {
+	dir = storage.NormalizeUploadDir(dir, "HomeSentry")
+	res := m.db.WithContext(ctx).Model(&model.StorageCredential{}).
+		Where("provider = ?", provider).Update("upload_dir", dir)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return fmt.Errorf("provider %s 未配置，请先扫码登录", provider)
+	}
+	return nil
 }
 
 // Activate 激活指定 provider（互斥）

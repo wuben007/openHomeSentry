@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
-  Alert, Avatar, Button, Card, Descriptions, Divider, Modal, Row,
+  Alert, Avatar, Button, Card, Descriptions, Divider, Input, Modal, Row,
   Space, Spin, Tag, Typography, message,
 } from 'antd'
 import {
@@ -39,6 +39,8 @@ export default function StorageSettings() {
   const [poll, setPoll] = useState<PollResult | undefined>()
   const [qrLoading, setQrLoading] = useState(false)
   const [testing, setTesting] = useState<string | null>(null)
+  const [dirDraft, setDirDraft] = useState<Record<string, string>>({})
+  const [dirSaving, setDirSaving] = useState<string | null>(null)
   const pollTimer = useRef<number | null>(null)
 
   const stopPolling = useCallback(() => {
@@ -124,8 +126,20 @@ export default function StorageSettings() {
     })
   }, [load])
 
-  const doTest = useCallback(async (provider: string) => {
-    setTesting(provider)
+  const saveDir = useCallback(async (provider: string, fallback: string) => {
+    const dir = (dirDraft[provider] ?? fallback ?? '').trim() || 'HomeSentry'
+    setDirSaving(provider)
+    try {
+      await api.put(`/storage/upload-dir/${provider}`, { dir })
+      message.success(`上传目录已设为 ${dir}`)
+      setDirDraft((d) => ({ ...d, [provider]: dir }))
+      void load()
+    } catch { /* 拦截器已提示 */ } finally {
+      setDirSaving(null)
+    }
+  }, [dirDraft, load])
+
+  const doTest = useCallback(async (provider: string) => {    setTesting(provider)
     try {
       const res: any = await api.post(`/storage/test/${provider}`)
       const r = res.result || {}
@@ -206,6 +220,32 @@ export default function StorageSettings() {
                     </Descriptions>
                   ) : (
                     <Alert type="warning" showIcon message="尚未登录" description="点击下方按钮扫码授权" style={{ marginBottom: 16 }} />
+                  )}
+
+                  {p.configured && (
+                    <div style={{ marginBottom: 16 }}>
+                      <div style={{ fontSize: 13, marginBottom: 6, color: '#555' }}>上传目录（录像归档位置）</div>
+                      <Space.Compact style={{ width: '100%' }}>
+                        <Input
+                          addonBefore="/"
+                          placeholder="HomeSentry"
+                          value={dirDraft[p.provider] ?? p.upload_dir ?? ''}
+                          onChange={(e) => setDirDraft((d) => ({ ...d, [p.provider]: e.target.value }))}
+                          onPressEnter={() => saveDir(p.provider, p.upload_dir || '')}
+                        />
+                        <Button
+                          type="primary"
+                          loading={dirSaving === p.provider}
+                          onClick={() => saveDir(p.provider, p.upload_dir || '')}
+                        >
+                          保存
+                        </Button>
+                      </Space.Compact>
+                      <div style={{ fontSize: 12, color: '#999', marginTop: 4 }}>
+                        实际写入：<code>{(dirDraft[p.provider] ?? p.upload_dir ?? 'HomeSentry')}/流名称/日期/</code>，
+                        文件按起始时间命名（如 <code>前门_20261214_160000.mp4</code>）
+                      </div>
+                    </div>
                   )}
 
                   <Space wrap>

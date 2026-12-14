@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/url"
@@ -16,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -27,9 +29,14 @@ type WoPanAdapter struct {
 	RefreshTok string
 	FamilyID   string
 	RootDirID  string
-	http       *http.Client
-	baseURL    string
-	uploadURL  string
+	// UploadDir 上传根目录（相对空间根），如 "HomeSentry"；录像按 UploadDir/流名称/日期/ 落盘
+	UploadDir string
+	http      *http.Client
+	baseURL   string
+	uploadURL string
+
+	dirMu    sync.Mutex
+	dirCache map[string]string
 }
 
 const (
@@ -43,6 +50,7 @@ const (
 	apiFileList = "/openapi/client/getFileList"
 	apiDelete   = "/openapi/client/deleteFile"
 	apiDownload = "/openapi/client/getDownloadUrl"
+	apiMkdir    = "/openapi/client/createFolder"
 )
 
 func NewWoPanAdapter(access, refresh, family, rootDir string) *WoPanAdapter {
@@ -50,7 +58,14 @@ func NewWoPanAdapter(access, refresh, family, rootDir string) *WoPanAdapter {
 		AccessTok: access, RefreshTok: refresh, FamilyID: family, RootDirID: rootDir,
 		http:    &http.Client{Timeout: 60 * time.Second},
 		baseURL: wopanBase, uploadURL: wopanUpload,
+		dirCache: make(map[string]string),
 	}
+}
+
+// SetUploadDir 设置上传根目录
+func (w *WoPanAdapter) SetUploadDir(dir string) *WoPanAdapter {
+	w.UploadDir = NormalizeUploadDir(dir, "HomeSentry")
+	return w
 }
 
 type wopanResp struct {
@@ -185,7 +200,7 @@ func (w *WoPanAdapter) Upload(ctx context.Context, localPath, remoteDir string) 
 	}
 	fileID := extractFileID(lastResp)
 	return &ObjectInfo{
-		FileID: fileID, Name: fileName, Path: filepath.Join(remoteDir, fileName),
+		FileID: fileID, Name: fileName, Path: joinCloudPath(w.UploadDir, remoteDir, fileName),
 		Size: stat.Size(), ModTime: stat.ModTime(),
 	}, nil
 }
@@ -322,7 +337,7 @@ func (w *WoPanAdapter) GetDirectURL(ctx context.Context, fileID string) (string,
 
 // Stat 查询文件信息
 func (w *WoPanAdapter) Stat(ctx context.Context, fileID string) (*ObjectInfo, error) {
-	list, err := w.List(ctx, w.RootDirID)
+	list, err := w.List(ctx, "")
 	if err != nil {
 		return nil, err
 	}
@@ -337,8 +352,15 @@ func (w *WoPanAdapter) Stat(ctx context.Context, fileID string) (*ObjectInfo, er
 // Probe 探测接口能力
 func (w *WoPanAdapter) Probe(ctx context.Context) (*ProbeResult, error) {
 	result := &ProbeResult{Details: make(map[string]string)}
-	// 1. 目录列表
-	list, err := w.List(ctx, w.RootDirID)
+	// 1. 上传目录（不存在则创建）
+	dirID, derr := w.resolveDir(ctx, "")
+	if derr != nil {
+		result.Details["upload_dir"] = derr.Error()
+	} else {
+		result.Details["upload_dir"] = "ok, id=" + dirID + " path=" + w.UploadDir
+	}
+	// 2. 目录列表
+	list, err := w.List(ctx, "")
 	if err != nil {
 		result.Details["list"] = err.Error()
 	} else {
@@ -387,10 +409,102 @@ func (w *WoPanAdapter) Probe(ctx context.Context) (*ProbeResult, error) {
 }
 
 func (w *WoPanAdapter) resolveDir(ctx context.Context, remoteDir string) (string, error) {
-	if remoteDir == "" || remoteDir == "/" {
-		return w.RootDirID, nil
+	root := w.RootDirID
+	if root == "" {
+		root = "0"
 	}
-	return w.RootDirID, nil // 简化：所有文件上传到配置根目录
+	full := joinCloudPath(w.UploadDir, remoteDir)
+	if full == "" {
+		return root, nil
+	}
+
+	w.dirMu.Lock()
+	defer w.dirMu.Unlock()
+	if w.dirCache == nil {
+		w.dirCache = make(map[string]string)
+	}
+	if id, ok := w.dirCache[full]; ok {
+		return id, nil
+	}
+	parent := root
+	for _, seg := range strings.Split(full, "/") {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
+		child := w.findChild(ctx, parent, seg)
+		if child == "" {
+			id, err := w.createFolder(ctx, parent, seg)
+			if err != nil {
+				// 联通云盘建目录接口未公开，失败时不要阻断录像：保持父目录继续上传，
+				// 并在日志里说明，便于用户知道目录没建成。
+				log.Printf("wopan: 创建目录 %q 失败(%v)，本次上传回退到父目录", seg, err)
+				w.dirCache[full] = parent
+				return parent, nil
+			}
+			child = id
+		}
+		parent = child
+	}
+	w.dirCache[full] = parent
+	return parent, nil
+}
+
+// findChild 在 parent 下按名称查找子目录（找不到返回空串）
+func (w *WoPanAdapter) findChild(ctx context.Context, parent, name string) string {
+	items, err := w.listByDirID(ctx, parent, "")
+	if err != nil {
+		return ""
+	}
+	for _, it := range items {
+		if it.IsDir && it.Name == name {
+			return it.FileID
+		}
+	}
+	return ""
+}
+
+// createFolder 创建目录（接口未公开，失败由调用方降级处理）
+func (w *WoPanAdapter) createFolder(ctx context.Context, parent, name string) (string, error) {
+	body := url.Values{
+		"accessToken": {w.AccessTok}, "directoryId": {parent},
+		"fileName": {name}, "folderName": {name}, "spaceType": {"0"},
+	}
+	respBytes, err := w.do(ctx, http.MethodPost, w.baseURL+apiMkdir, strings.NewReader(body.Encode()), "application/x-www-form-urlencoded")
+	if err != nil {
+		return "", err
+	}
+	var parsed struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+		Data struct {
+			Fid      string `json:"fid"`
+			FileID   string `json:"fileId"`
+			ID       string `json:"id"`
+			FileName string `json:"fileName"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(respBytes, &parsed); err != nil {
+		return "", err
+	}
+	if parsed.Code != 0 && parsed.Code != 200 {
+		return "", fmt.Errorf("code=%d %s", parsed.Code, parsed.Msg)
+	}
+	id := parsed.Data.Fid
+	if id == "" {
+		id = parsed.Data.FileID
+	}
+	if id == "" {
+		id = parsed.Data.ID
+	}
+	if id == "" {
+		// 有些实现只返回成功、需要再列一次目录拿 id
+		id = w.findChild(ctx, parent, name)
+	}
+	if id == "" {
+		return "", fmt.Errorf("create folder %s returned no id", name)
+	}
+	return id, nil
 }
 
 func boolStr(b bool) string {

@@ -126,6 +126,15 @@ services:
       STORAGE_DRIVER: ${STORAGE_DRIVER:-wopan}
       STORAGE_LOCAL_CACHE: /app/data/cache
       CLIP_DURATION_SECONDS: ${CLIP_DURATION_SECONDS:-120}
+      # 合成归档：连续 N 个小切片拼成一个云盘档案（120s × 5 = 10 分钟一段）
+      RECORD_ARCHIVE_SEGMENTS: ${RECORD_ARCHIVE_SEGMENTS:-5}
+      # 画面左上角烧录时间戳（需要重新编码，CPU 略增；关掉则 -c copy 直录）
+      RECORD_BURN_TIMESTAMP: ${RECORD_BURN_TIMESTAMP:-true}
+      RECORD_ENCODE_PRESET: ${RECORD_ENCODE_PRESET:-veryfast}
+      RECORD_FPS: ${RECORD_FPS:-8}
+      # 云盘上传目录（录像落在 <目录>/流名称/日期/ 下）
+      ALIYUN_UPLOAD_DIR: ${ALIYUN_UPLOAD_DIR:-HomeSentry}
+      WOPAN_UPLOAD_DIR: ${WOPAN_UPLOAD_DIR:-HomeSentry}
       RESTORE_ON_START: ${RESTORE_ON_START:-true}
       TZ: Asia/Shanghai
     ports:

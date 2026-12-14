@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -139,3 +140,44 @@ func FileExists(path string) bool {
 }
 
 var ErrNotFound = fmt.Errorf("object not found")
+
+// NormalizeUploadDir 归一化上传目录：统一用 / 分隔，去掉首尾斜杠；
+// 空值时返回 fallback（默认 HomeSentry），保证录像不会散落在云盘根目录。
+func NormalizeUploadDir(dir, fallback string) string {
+	d := strings.TrimSpace(strings.ReplaceAll(dir, "\\", "/"))
+	d = strings.Trim(d, "/")
+	// 折叠重复斜杠
+	for strings.Contains(d, "//") {
+		d = strings.ReplaceAll(d, "//", "/")
+	}
+	if d == "" {
+		return strings.Trim(fallback, "/")
+	}
+	return d
+}
+
+// joinCloudPath 用 / 拼接云盘路径，忽略空段
+func joinCloudPath(parts ...string) string {
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.Trim(strings.ReplaceAll(p, "\\", "/"), "/")
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return strings.Join(out, "/")
+}
+
+// SafeCloudName 把流名称转成云盘/本地都安全的目录名（各云盘禁止的字符统一替换为 -）
+func SafeCloudName(name, fallback string) string {
+	r := strings.NewReplacer("/", "-", "\\", "-", ":", "-", "*", "-", "?", "-",
+		"\"", "-", "<", "-", ">", "-", "|", "-", "\n", " ", "\r", " ", "\t", " ")
+	out := strings.TrimSpace(r.Replace(name))
+	for strings.Contains(out, "  ") {
+		out = strings.ReplaceAll(out, "  ", " ")
+	}
+	if out == "" || out == "." || out == ".." {
+		return fallback
+	}
+	return out
+}

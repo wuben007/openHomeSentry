@@ -99,23 +99,44 @@ func (s *Service) ClipCalendar(ctx context.Context, streamID string, days int) (
 }
 
 // ListClips 支持按事件类型筛选
-func (s *Service) ListClips(ctx context.Context, streamID, eventType string, start, end time.Time, page, size int) ([]model.Clip, int64, error) {
+// ClipFilter 录像档案查询条件
+type ClipFilter struct {
+	StreamID  string
+	EventType string
+	Start     time.Time
+	End       time.Time
+	OnlyAlert bool
+	Page      int
+	Size      int
+}
+
+func (s *Service) ListClips(ctx context.Context, f ClipFilter) ([]model.Clip, int64, error) {
 	q := s.db.Model(&model.Clip{}).Where("status = 'ready'")
-	if streamID != "" {
-		q = q.Where("stream_id = ?", streamID)
+	if f.StreamID != "" {
+		q = q.Where("stream_id = ?", f.StreamID)
 	}
-	if !start.IsZero() {
-		q = q.Where("start_time >= ?", start)
+	if !f.Start.IsZero() {
+		q = q.Where("start_time >= ?", f.Start)
 	}
-	if !end.IsZero() {
-		q = q.Where("start_time <= ?", end)
+	if !f.End.IsZero() {
+		q = q.Where("start_time <= ?", f.End)
 	}
-	if eventType != "" {
-		q = q.Where("id IN (?)", s.db.Model(&model.AIEvent{}).Select("clip_id").Where("type = ?", eventType))
+	if f.OnlyAlert {
+		q = q.Where("is_alert = ?", true)
+	}
+	if f.EventType != "" {
+		q = q.Where("id IN (?)", s.db.Model(&model.AIEvent{}).Select("clip_id").Where("type = ?", f.EventType))
 	}
 	var total int64
 	if err := q.Count(&total).Error; err != nil {
 		return nil, 0, err
+	}
+	page, size := f.Page, f.Size
+	if page < 1 {
+		page = 1
+	}
+	if size < 1 {
+		size = 50
 	}
 	var clips []model.Clip
 	if err := q.Order("start_time desc").Offset((page - 1) * size).Limit(size).Find(&clips).Error; err != nil {

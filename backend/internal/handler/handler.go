@@ -98,6 +98,7 @@ func (h *Handler) Routes(r *gin.Engine) {
 		authed.POST("/storage/activate/:provider", auth.RequireRole("admin"), h.ActivateStorage)
 		authed.DELETE("/storage/credential/:provider", auth.RequireRole("admin"), h.DeleteStorageCredential)
 		authed.POST("/storage/test/:provider", auth.RequireRole("admin"), h.TestStorage)
+		authed.PUT("/storage/upload-dir/:provider", auth.RequireRole("admin"), h.SetStorageUploadDir)
 
 		// 从联通云盘历史目录恢复索引
 		authed.POST("/restore/scan", auth.RequireRole("admin", "operator"), h.RestoreScan)
@@ -309,6 +310,7 @@ func (h *Handler) ListClips(c *gin.Context) {
 	eventType := c.Query("event_type")
 	start, _ := time.Parse(time.RFC3339, c.Query("start"))
 	end, _ := time.Parse(time.RFC3339, c.Query("end"))
+	onlyAlert := c.Query("only_alert") == "true" || c.Query("only_alert") == "1"
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	size, _ := strconv.Atoi(c.DefaultQuery("size", "50"))
 	if page < 1 {
@@ -317,7 +319,10 @@ func (h *Handler) ListClips(c *gin.Context) {
 	if size < 1 || size > 200 {
 		size = 50
 	}
-	clips, total, err := h.svc.ListClips(c.Request.Context(), streamID, eventType, start, end, page, size)
+	clips, total, err := h.svc.ListClips(c.Request.Context(), service.ClipFilter{
+		StreamID: streamID, EventType: eventType, Start: start, End: end,
+		OnlyAlert: onlyAlert, Page: page, Size: size,
+	})
 	if err != nil {
 		c.JSON(500, gin.H{"error": err.Error()})
 		return

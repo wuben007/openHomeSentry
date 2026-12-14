@@ -2,6 +2,7 @@ package handler
 
 import (
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -29,6 +30,7 @@ func (h *Handler) ListStorageProviders(c *gin.Context) {
 			"provider": p, "name": meta[p], "configured": false,
 			"active": false, "display_name": "", "masked_token": "",
 			"status": "", "status_msg": "", "token_expires": nil,
+			"upload_dir": "",
 		}
 		for _, cred := range creds {
 			if cred.Provider == p {
@@ -39,6 +41,7 @@ func (h *Handler) ListStorageProviders(c *gin.Context) {
 				item["status"] = cred.Status
 				item["status_msg"] = cred.StatusMsg
 				item["token_expires"] = cred.TokenExpires
+				item["upload_dir"] = cred.UploadDir
 				if !cred.TokenExpires.IsZero() && cred.TokenExpires.Before(time.Now()) {
 					item["status"] = "expired"
 				}
@@ -155,9 +158,11 @@ func (h *Handler) TestStorage(c *gin.Context) {
 	var adapter storage.Adapter
 	switch provider {
 	case "aliyun":
-		adapter = storage.NewAliyunAdapter(cred.AccessToken, cred.RefreshToken, cred.DriveID, cred.RootDirID)
+		adapter = storage.NewAliyunAdapter(cred.AccessToken, cred.RefreshToken, cred.DriveID, cred.RootDirID).
+			SetUploadDir(cred.UploadDir)
 	case "wopan":
-		adapter = storage.NewWoPanAdapter(cred.AccessToken, cred.RefreshToken, "", cred.RootDirID)
+		adapter = storage.NewWoPanAdapter(cred.AccessToken, cred.RefreshToken, "", cred.RootDirID).
+			SetUploadDir(cred.UploadDir)
 	default:
 		c.JSON(http.StatusBadRequest, gin.H{"error": "unsupported provider"})
 		return
@@ -173,6 +178,34 @@ func (h *Handler) TestStorage(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"ok": true, "result": result})
+}
+
+// SetStorageUploadDir 配置云盘上传目录
+// PUT /api/v1/storage/upload-dir/:provider  body: {"dir":"HomeSentry"}
+func (h *Handler) SetStorageUploadDir(c *gin.Context) {
+	provider := c.Param("provider")
+	if provider != "aliyun" && provider != "wopan" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "unsupported provider: " + provider})
+		return
+	}
+	var body struct {
+		Dir string `json:"dir"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "参数错误: " + err.Error()})
+		return
+	}
+	dir := storage.NormalizeUploadDir(body.Dir, "HomeSentry")
+	if strings.Contains(dir, "..") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "目录名不能包含 .."})
+		return
+	}
+	if err := h.cloudAuth.SetUploadDir(c.Request.Context(), provider, dir); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	h.rebuildFactory(c)
+	c.JSON(http.StatusOK, gin.H{"ok": true, "provider": provider, "upload_dir": dir})
 }
 
 // rebuildFactory 重新构建存储适配器（凭据变更后立即生效）。

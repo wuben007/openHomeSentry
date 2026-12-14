@@ -88,11 +88,9 @@ func (s *Service) ScanAll(ctx context.Context) (*model.RestoreRecord, error) {
 		clips:   make(map[clipKey]*storage.ObjectInfo),
 		snapsBy: make(map[string]string), spriteBy: make(map[string]string),
 	}
-	root := s.cfg.WoPan.RootDirID
-	if root == "" {
-		root = "0"
-	}
-	if err := s.walk(ctx, root, "", 0, state); err != nil {
+	// 根目录由适配器解析（阿里云盘 root / 联通云盘空间根 / 上传目录），
+	// 不再写死 WOPAN_ROOT_DIR_ID，否则阿里云盘会拿 "0" 去列目录直接 404。
+	if err := s.walk(ctx, "", "", 0, state); err != nil {
 		return nil, err
 	}
 
@@ -118,11 +116,9 @@ func (s *Service) ScanStream(ctx context.Context, streamID string) (*model.Resto
 	defer func() { s.mu.Lock(); s.running = false; s.mu.Unlock() }()
 
 	state := &scanState{clips: make(map[clipKey]*storage.ObjectInfo), snapsBy: make(map[string]string), spriteBy: make(map[string]string)}
-	root := s.cfg.WoPan.RootDirID
-	if root == "" {
-		root = "0"
-	}
-	if err := s.walk(ctx, root, "", 0, state); err != nil {
+	// 根目录由适配器解析（阿里云盘 root / 联通云盘空间根 / 上传目录），
+	// 不再写死 WOPAN_ROOT_DIR_ID，否则阿里云盘会拿 "0" 去列目录直接 404。
+	if err := s.walk(ctx, "", "", 0, state); err != nil {
 		return nil, err
 	}
 
@@ -153,7 +149,10 @@ func (s *Service) walk(ctx context.Context, dirID, dirPath string, depth int, st
 	lister, ok := s.cur().(storage.DirLister)
 	var items []storage.ObjectInfo
 	var err error
-	if ok {
+	if dirID == "" {
+		// 根目录：交给适配器解析（阿里云盘 root / 联通云盘空间根 / 上传目录）
+		items, err = s.cur().List(ctx, "")
+	} else if ok {
 		items, err = lister.ListDirByID(ctx, dirID)
 	} else {
 		items, err = s.cur().List(ctx, dirPath)
@@ -238,6 +237,16 @@ func (s *Service) apply(ctx context.Context, st *scanState, mode string) *model.
 		obj := st.clips[k]
 		stream, ok := streamCache[k.streamID]
 		if !ok {
+			// 新归档按「流名称」建目录/命名，历史数据用 streamID，两种都要能对上已有流
+			for _, cand := range allStreams {
+				if strings.EqualFold(cand.Name, k.streamID) {
+					stream, ok = cand, true
+					streamCache[k.streamID] = cand
+					break
+				}
+			}
+		}
+		if !ok {
 			stream = model.Stream{
 				Name: k.streamID, App: "live", StreamID: k.streamID, Status: "offline",
 				RecordEnabled: true, RetentionDays: 30, ClipDurationSec: s.cfg.Storage.ClipDurationSec,
@@ -295,8 +304,13 @@ func (s *Service) apply(ctx context.Context, st *scanState, mode string) *model.
 			DurationSec: duration, CloudFileID: obj.FileID, CloudPath: obj.Path,
 			SizeBytes: obj.Size, Status: "ready", RetainUntil: retainUntil,
 			SnapURL: snapID, SpriteURL: spriteID,
-			SpriteFrames: 12, SpriteCols: 4, SpriteFrameW: 160, SpriteFrameH: 90,
-			SpriteInterval: float64(duration) / 12,
+			SpriteFrames: 20, SpriteCols: 5, SpriteFrameW: 160, SpriteFrameH: 90,
+			SpriteInterval: float64(duration) / 20,
+		}
+		// 历史切片是 12 帧 4 列，新合成档案是 20 帧 5 列，按档案时长粗分
+		if duration <= 300 {
+			clip.SpriteFrames, clip.SpriteCols = 12, 4
+			clip.SpriteInterval = float64(duration) / 12
 		}
 		if err := s.db.Create(&clip).Error; err != nil {
 			rec.Errors++
@@ -341,11 +355,9 @@ func (s *Service) Preview(ctx context.Context) (map[string]interface{}, error) {
 		return nil, fmt.Errorf("存储适配器未配置")
 	}
 	state := &scanState{clips: make(map[clipKey]*storage.ObjectInfo), snapsBy: make(map[string]string), spriteBy: make(map[string]string)}
-	root := s.cfg.WoPan.RootDirID
-	if root == "" {
-		root = "0"
-	}
-	if err := s.walk(ctx, root, "", 0, state); err != nil {
+	// 根目录由适配器解析（阿里云盘 root / 联通云盘空间根 / 上传目录），
+	// 不再写死 WOPAN_ROOT_DIR_ID，否则阿里云盘会拿 "0" 去列目录直接 404。
+	if err := s.walk(ctx, "", "", 0, state); err != nil {
 		return nil, err
 	}
 	return map[string]interface{}{
