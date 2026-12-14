@@ -25,10 +25,25 @@ type Service struct {
 	cfg     *config.Config
 	db      *gorm.DB
 	adapter storage.Adapter
-	cache   *storage.LocalCache
+	// adapterFn 动态取当前云盘适配器：扫码登录成功后无需重启即可恢复
+	adapterFn func() storage.Adapter
+	cache     *storage.LocalCache
 
 	mu      sync.Mutex
 	running bool
+}
+
+// SetAdapterProvider 注入动态适配器提供者（通常指向 storage.Factory.Current）
+func (s *Service) SetAdapterProvider(fn func() storage.Adapter) { s.adapterFn = fn }
+
+// cur 返回当前可用的存储适配器
+func (s *Service) cur() storage.Adapter {
+	if s.adapterFn != nil {
+		if a := s.adapterFn(); a != nil {
+			return a
+		}
+	}
+	return s.adapter
 }
 
 func New(cfg *config.Config, db *gorm.DB, adapter storage.Adapter, cache *storage.LocalCache) *Service {
@@ -57,7 +72,7 @@ type scanState struct {
 
 // ScanAll 扫描整棵云盘目录树并重建索引；同一时刻只允许一次扫描
 func (s *Service) ScanAll(ctx context.Context) (*model.RestoreRecord, error) {
-	if s.adapter == nil {
+	if s.cur() == nil {
 		return nil, fmt.Errorf("存储适配器未配置（请设置 WOPAN_ACCESS_TOKEN）")
 	}
 	s.mu.Lock()
@@ -89,7 +104,7 @@ func (s *Service) ScanAll(ctx context.Context) (*model.RestoreRecord, error) {
 
 // ScanStream 仅恢复指定流的录像（按文件名前缀匹配）
 func (s *Service) ScanStream(ctx context.Context, streamID string) (*model.RestoreRecord, error) {
-	if s.adapter == nil {
+	if s.cur() == nil {
 		return nil, fmt.Errorf("存储适配器未配置")
 	}
 	// 复用全量扫描后按流过滤写入：先取该流已有对象，避免全库重复建索引
@@ -135,13 +150,13 @@ func (s *Service) walk(ctx context.Context, dirID, dirPath string, depth int, st
 	if depth > 6 {
 		return nil
 	}
-	lister, ok := s.adapter.(storage.DirLister)
+	lister, ok := s.cur().(storage.DirLister)
 	var items []storage.ObjectInfo
 	var err error
 	if ok {
 		items, err = lister.ListDirByID(ctx, dirID)
 	} else {
-		items, err = s.adapter.List(ctx, dirPath)
+		items, err = s.cur().List(ctx, dirPath)
 	}
 	if err != nil {
 		st.errors++
@@ -322,7 +337,7 @@ func (s *Service) ListRecords(limit int) ([]model.RestoreRecord, error) {
 
 // Preview 统计云盘中可恢复的切片数量（不写库）
 func (s *Service) Preview(ctx context.Context) (map[string]interface{}, error) {
-	if s.adapter == nil {
+	if s.cur() == nil {
 		return nil, fmt.Errorf("存储适配器未配置")
 	}
 	state := &scanState{clips: make(map[clipKey]*storage.ObjectInfo), snapsBy: make(map[string]string), spriteBy: make(map[string]string)}

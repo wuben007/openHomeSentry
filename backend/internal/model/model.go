@@ -1,6 +1,7 @@
 package model
 
 import (
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -187,6 +188,16 @@ type StorageCredential struct {
 	LastSyncAt   time.Time `json:"last_sync_at"`                                 // 最近刷新时间
 	Status       string    `gorm:"size:16;default:ok" json:"status"`             // ok | expired | error
 	StatusMsg    string    `gorm:"size:512" json:"status_msg"`
+}
+
+// BeforeSave 保证 jsonb 列不会写入空字符串。
+// Extra 的零值是 ""，直接落库会被 PostgreSQL 判为非法 JSON（22P02:
+// invalid input syntax for type json），扫码登录保存凭据时就会失败。
+func (c *StorageCredential) BeforeSave(tx *gorm.DB) error {
+	if strings.TrimSpace(c.Extra) == "" {
+		c.Extra = "{}"
+	}
+	return nil
 }
 
 // MaskedAccessToken 返回脱敏令牌，供界面回显

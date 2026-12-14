@@ -27,8 +27,11 @@ type Recorder struct {
 	cfg     *config.Config
 	db      *gorm.DB
 	adapter storage.Adapter
-	cache   *storage.LocalCache
-	zlm     *zlm.Client
+	// adapterFn 动态获取当前存储适配器。扫码登录云盘成功后 factory 会重建，
+	// 录像器无需重启即可拿到新适配器开始录制。
+	adapterFn func() storage.Adapter
+	cache     *storage.LocalCache
+	zlm       *zlm.Client
 
 	mu    sync.Mutex
 	procs map[uuid.UUID]*exec.Cmd
@@ -50,15 +53,30 @@ func New(cfg *config.Config, db *gorm.DB, adapter storage.Adapter, cache *storag
 	}
 }
 
+// SetAdapterProvider 注入动态适配器提供者（通常指向 storage.Factory.Current）
+func (r *Recorder) SetAdapterProvider(fn func() storage.Adapter) {
+	r.adapterFn = fn
+}
+
+// currentAdapter 返回当前可用的存储适配器；未配置云盘时为 nil
+func (r *Recorder) currentAdapter() storage.Adapter {
+	if r.adapterFn != nil {
+		if a := r.adapterFn(); a != nil {
+			return a
+		}
+	}
+	return r.adapter
+}
+
 // Start 启动录制同步与切片处理循环
 func (r *Recorder) Start() {
-	if r.adapter == nil {
-		log.Printf("recorder disabled: storage adapter not configured (set WOPAN_ACCESS_TOKEN)")
-		return
-	}
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		log.Printf("recorder disabled: ffmpeg not found in PATH")
 		return
+	}
+	if r.currentAdapter() == nil {
+		// 不再直接退出：云盘凭据可能在运行期才扫码登录，循环里会实时取适配器。
+		log.Printf("recorder waiting: storage adapter not configured yet, will start after cloud login")
 	}
 	go func() {
 		ticker := time.NewTicker(10 * time.Second)
@@ -117,6 +135,10 @@ func (r *Recorder) syncRecordings() {
 	if err := r.db.Where("status = ? AND record_enabled = ?", "online", true).Find(&streams).Error; err != nil {
 		return
 	}
+	// 没有云盘后端时不要起 ffmpeg：切片只会在本地堆积、无法归档。
+	if r.currentAdapter() == nil {
+		streams = nil
+	}
 
 	want := make(map[uuid.UUID]bool)
 	for _, s := range streams {
@@ -156,7 +178,9 @@ func (r *Recorder) startRecording(s model.Stream) {
 	}
 
 	dir := r.cache.EnsureDir(s.StreamID)
-	flvURL := r.zlm.PlayURL(s.App, s.StreamID, "flv")
+	// ffmpeg 跑在服务端，必须用容器内可解析的绝对地址；
+	// 浏览器侧的 ZLM_PLAY_URL 可能是同源相对路径（/zlm），不能给它用。
+	flvURL := r.zlm.PlayURLInternal(s.App, s.StreamID, "flv")
 	// 文件名带时间戳，便于扁平云盘目录下识别归属
 	pattern := filepath.Join(dir, fmt.Sprintf("%s_%%Y%%m%%d_%%H%%M%%S.mp4", s.StreamID))
 
@@ -199,7 +223,7 @@ func (r *Recorder) startRecording(s model.Stream) {
 
 // processSegments 扫描本地缓存中的 mp4 切片，稳定后上传云盘并建索引
 func (r *Recorder) processSegments(ctx context.Context) {
-	if r.adapter == nil {
+	if r.currentAdapter() == nil {
 		return
 	}
 	root := r.cache.Root
@@ -258,7 +282,11 @@ func (r *Recorder) indexSegment(ctx context.Context, path string, info os.FileIn
 	}
 
 	remoteDir := fmt.Sprintf("%s/%s", stream.StreamID, startTime.Format("20060102"))
-	obj, err := r.adapter.Upload(ctx, path, remoteDir)
+	ad := r.currentAdapter()
+	if ad == nil {
+		return fmt.Errorf("storage adapter not ready")
+	}
+	obj, err := ad.Upload(ctx, path, remoteDir)
 	if err != nil {
 		return fmt.Errorf("upload segment: %w", err)
 	}
@@ -301,7 +329,11 @@ func (r *Recorder) makeSnapshot(ctx context.Context, clipPath string, stream mod
 	if err := cmd.Run(); err != nil {
 		return ""
 	}
-	obj, err := r.adapter.Upload(ctx, snapPath, fmt.Sprintf("%s/%s/snap", stream.StreamID, at.Format("20060102")))
+	ad := r.currentAdapter()
+	if ad == nil {
+		return ""
+	}
+	obj, err := ad.Upload(ctx, snapPath, fmt.Sprintf("%s/%s/snap", stream.StreamID, at.Format("20060102")))
 	if err != nil {
 		return ""
 	}
@@ -341,7 +373,11 @@ func (r *Recorder) makeSprite(ctx context.Context, clipPath string, stream model
 		log.Printf("make sprite failed for %s: %v", clipPath, err)
 		return info
 	}
-	obj, err := r.adapter.Upload(ctx, spritePath, fmt.Sprintf("%s/%s/sprite", stream.StreamID, at.Format("20060102")))
+	ad := r.currentAdapter()
+	if ad == nil {
+		return info
+	}
+	obj, err := ad.Upload(ctx, spritePath, fmt.Sprintf("%s/%s/sprite", stream.StreamID, at.Format("20060102")))
 	if err != nil {
 		log.Printf("upload sprite failed: %v", err)
 		return info

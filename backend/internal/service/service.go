@@ -28,10 +28,24 @@ type Service struct {
 	db       *gorm.DB
 	store    *store.Store
 	adapter  storage.Adapter
+	adapterFn func() storage.Adapter // 动态取当前云盘适配器（扫码登录后生效）
 	cache    *storage.LocalCache
 	hub      *hub.Hub
 	notifier *notify.Notifier
 	rangeOK  bool
+}
+
+// SetAdapterProvider 注入动态适配器提供者（通常指向 storage.Factory.Current）
+func (s *Service) SetAdapterProvider(fn func() storage.Adapter) { s.adapterFn = fn }
+
+// cur 返回当前可用的存储适配器
+func (s *Service) cur() storage.Adapter {
+	if s.adapterFn != nil {
+		if a := s.adapterFn(); a != nil {
+			return a
+		}
+	}
+	return s.adapter
 }
 
 func New(cfg *config.Config, s *store.Store, adapter storage.Adapter, cache *storage.LocalCache, h *hub.Hub) *Service {
@@ -120,7 +134,7 @@ func (s *Service) PlayClipURL(ctx context.Context, clipID string) (string, error
 	if clip.LocalPath != "" && storage.FileExists(clip.LocalPath) {
 		return "/api/v1/clips/file/" + clip.ID.String(), nil
 	}
-	if s.adapter == nil {
+	if s.cur() == nil {
 		return "", fmt.Errorf("storage adapter not configured; set WOPAN_ACCESS_TOKEN in .env")
 	}
 	// 秒开模式：走后端流式代理，后端对云盘直链发 Range 请求，前端只访问本地接口
@@ -151,7 +165,7 @@ func (s *Service) ListAlerts(ctx context.Context, streamID, status, level string
 
 // UploadSnapshot 将 base64 帧保存为本地 jpg 并上传云盘，返回云盘 fileId
 func (s *Service) UploadSnapshot(ctx context.Context, streamID uuid.UUID, frameB64 string) string {
-	if frameB64 == "" || s.adapter == nil {
+	if frameB64 == "" || s.cur() == nil {
 		return ""
 	}
 	data, err := base64.StdEncoding.DecodeString(frameB64)
@@ -165,7 +179,7 @@ func (s *Service) UploadSnapshot(ctx context.Context, streamID uuid.UUID, frameB
 		return ""
 	}
 	remoteDir := fmt.Sprintf("%s/%s/snap", streamID.String(), time.Now().Format("20060102"))
-	obj, err := s.adapter.Upload(ctx, local, remoteDir)
+	obj, err := s.cur().Upload(ctx, local, remoteDir)
 	if err != nil {
 		return ""
 	}
@@ -200,7 +214,7 @@ func (s *Service) ExtractFaceEmbedding(ctx context.Context, frameB64 string) ([]
 
 // UploadFacePhoto 将注册照片存本地并上传云盘，返回 fileId
 func (s *Service) UploadFacePhoto(ctx context.Context, userID uuid.UUID, frameB64 string) string {
-	if frameB64 == "" || s.adapter == nil {
+	if frameB64 == "" || s.cur() == nil {
 		return ""
 	}
 	data, err := base64.StdEncoding.DecodeString(frameB64)
@@ -213,7 +227,7 @@ func (s *Service) UploadFacePhoto(ctx context.Context, userID uuid.UUID, frameB6
 	if err := os.WriteFile(local, data, 0644); err != nil {
 		return ""
 	}
-	obj, err := s.adapter.Upload(ctx, local, fmt.Sprintf("faces/%s", userID.String()))
+	obj, err := s.cur().Upload(ctx, local, fmt.Sprintf("faces/%s", userID.String()))
 	if err != nil {
 		return ""
 	}
@@ -251,10 +265,10 @@ func (s *Service) OpenClipStream(ctx context.Context, clipID, rangeHeader string
 	}
 
 	// 云盘直链：透传 Range
-	if s.adapter == nil {
+	if s.cur() == nil {
 		return nil, fmt.Errorf("no storage adapter")
 	}
-	url, err := s.adapter.GetDirectURL(ctx, clip.CloudFileID)
+	url, err := s.cur().GetDirectURL(ctx, clip.CloudFileID)
 	if err != nil {
 		return nil, err
 	}
@@ -288,7 +302,7 @@ func (s *Service) OpenClipStream(ctx context.Context, clipID, rangeHeader string
 
 // FetchSnapshot 从云盘回源截图字节（供 HTTP 代理）
 func (s *Service) FetchSnapshot(ctx context.Context, fileID string) ([]byte, error) {
-	if s.adapter == nil {
+	if s.cur() == nil {
 		return nil, fmt.Errorf("no storage adapter")
 	}
 	dir := s.cache.EnsureDir("_snapshots")
@@ -296,7 +310,7 @@ func (s *Service) FetchSnapshot(ctx context.Context, fileID string) ([]byte, err
 	if storage.FileExists(local) {
 		return os.ReadFile(local)
 	}
-	if err := s.adapter.Download(ctx, fileID, local); err != nil {
+	if err := s.cur().Download(ctx, fileID, local); err != nil {
 		return nil, err
 	}
 	return os.ReadFile(local)
@@ -361,7 +375,7 @@ func (s *Service) LifecycleCleanup(ctx context.Context) error {
 	}
 	for _, clip := range expired {
 		if clip.CloudFileID != "" {
-			if err := s.adapter.Delete(ctx, clip.CloudFileID); err != nil {
+			if err := s.cur().Delete(ctx, clip.CloudFileID); err != nil {
 				continue
 			}
 		}

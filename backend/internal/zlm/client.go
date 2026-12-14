@@ -99,11 +99,27 @@ func (c *Client) StopRecord(app, stream string) error {
 // PlayURL 生成播放地址（用浏览器可达的 playBaseURL）
 // 新版 ZLM(>=2024) 的 HTTP-FLV 后缀为 .live.flv，HLS 为 /{stream}/hls.m3u8
 func (c *Client) PlayURL(app, stream, schema string) string {
+	return c.playURL(c.playBaseURL, app, stream, schema)
+}
+
+// PlayURLInternal 生成服务端（ffmpeg / 后端进程）可用的播放地址。
+// 浏览器侧 playBaseURL 可能是同源相对路径（如 /zlm），ffmpeg 无法直接使用，
+// 因此服务端必须走容器内绝对地址（ZLM_API_URL）。
+func (c *Client) PlayURLInternal(app, stream, schema string) string {
+	return c.playURL(c.baseURL, app, stream, schema)
+}
+
+func (c *Client) playURL(base, app, stream, schema string) string {
 	switch schema {
-	case "hls": return fmt.Sprintf("%s/%s/%s/hls.m3u8", c.playBaseURL, app, stream)
-	case "flv": return fmt.Sprintf("%s/%s/%s.live.flv", c.playBaseURL, app, stream)
-	case "ts":  return fmt.Sprintf("%s/%s/%s.live.ts", c.playBaseURL, app, stream)
-	case "rtc": return fmt.Sprintf("%s/index/api/webrtc?app=%s&stream=%s&type=play", c.playBaseURL, app, stream)
-	default: return fmt.Sprintf("%s/%s/%s.live.flv", c.playBaseURL, app, stream)
+	case "hls":
+		return fmt.Sprintf("%s/%s/%s/hls.m3u8", base, app, stream)
+	case "flv":
+		return fmt.Sprintf("%s/%s/%s.live.flv", base, app, stream)
+	case "ts":
+		return fmt.Sprintf("%s/%s/%s.live.ts", base, app, stream)
+	case "rtc":
+		return fmt.Sprintf("%s/index/api/webrtc?app=%s&stream=%s&type=play", base, app, stream)
+	default:
+		return fmt.Sprintf("%s/%s/%s.live.flv", base, app, stream)
 	}
 }

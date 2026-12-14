@@ -76,6 +76,7 @@ func main() {
 	cache := storage.NewLocalCache(cfg.Storage.LocalCache, cfg.Storage.CacheMaxGB)
 	z := zlm.New(cfg.ZLM.APIURL, cfg.ZLM.PlayURL, cfg.ZLM.Secret)
 	svc := service.New(cfg, s, adapter, cache, h)
+	svc.SetAdapterProvider(factory.Current)
 
 	// AI 分析调度器（事件回写 service）
 	// 截图节流：同一流同一类型事件 30 秒内只上传一张
@@ -100,12 +101,15 @@ func main() {
 	defer scheduler.Stop()
 
 	// 录像切片归档（ffmpeg 切片 -> 云盘 -> 索引）
+	// 适配器走 factory 动态取：扫码登录云盘成功后无需重启即可开始录像。
 	rec := recorder.New(cfg, s.DB, adapter, cache, z)
+	rec.SetAdapterProvider(factory.Current)
 	rec.Start()
 	defer rec.Stop()
 
 	// 历史数据恢复：从联通云盘目录重建本地索引（启动自动 + API 手动）
 	restoreSvc := restore.New(cfg, s.DB, adapter, cache)
+	restoreSvc.SetAdapterProvider(factory.Current)
 	hdlr := handler.New(cfg, s, authMgr, z, h, svc, restoreSvc, cloudAuth, factory)
 	if cfg.Restore.OnStart && adapter != nil {
 		go func() {
