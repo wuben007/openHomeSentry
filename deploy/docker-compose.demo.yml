@@ -63,7 +63,7 @@ services:
       REDIS_PASSWORD: ""
       REDIS_DB: "0"
       ZLM_API_URL: http://zlm:80
-      ZLM_PLAY_URL: http://localhost:8082
+      ZLM_PLAY_URL: /zlm
       ZLM_SECRET: "ohsdemo-fixed-secret-2026"
       STORAGE_DRIVER: wopan
       STORAGE_LOCAL_CACHE: /app/data/cache

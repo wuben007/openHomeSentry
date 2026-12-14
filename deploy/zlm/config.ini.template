@@ -5,6 +5,21 @@
 [api]
 secret=__ZLM_SECRET__
 
+[http]
+# 浏览器播放 FLV/HLS 是跨域请求（前端 8080 -> ZLM 8082），必须放开
+allow_cross_domains=1
+
+[hls]
+# 新版 ZLM 的 HLS 落盘目录是 [protocol] hls_save_path（下面的 filePath 是旧键，保留兼容）。
+# 必须和 [http] 的静态根目录（./www）一致，否则 .m3u8 能取到、.ts 分片却 404，
+# hls.js 会一直重试，表现为预览黑屏。
+filePath=./www
+segDur=2
+segNum=3
+
+[protocol]
+hls_save_path=./www
+
 [hook]
 enable=1
 on_publish=http://vms-api:8081/index/hook/on_publish?token=__ZLM_HOOK_TOKEN__

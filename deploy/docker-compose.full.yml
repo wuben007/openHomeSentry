@@ -62,6 +62,10 @@ services:
     container_name: ohs-full-oga
     environment:
       TZ: Asia/Shanghai
+      # 容器内没有 DPAPI/Keychain，重启后凭据库不会自动解锁，bridge 会因
+      # 「凭据库已锁定」起不来。在 .env 里设置 RG_MASTER_PASSPHRASE 即可开机
+      # 自动解锁；留空则该变量不生效，仍由 Web 界面手动输入。
+      RG_MASTER_PASSPHRASE: ${RG_MASTER_PASSPHRASE:-}
     ports:
       - "${OGA_PORT:-8081}:8080"        # open-ga 管理面
     volumes:
@@ -107,7 +111,7 @@ services:
       REDIS_PASSWORD: ${REDIS_PASSWORD:-}
       REDIS_DB: "0"
       ZLM_API_URL: http://zlm:80
-      ZLM_PLAY_URL: ${ZLM_PLAY_URL:-http://localhost:8082}
+      ZLM_PLAY_URL: ${ZLM_PLAY_URL:-/zlm}
       ZLM_SECRET: ${ZLM_SECRET:-change-me-zlm}
       ZLM_HOOK_TOKEN: ${ZLM_HOOK_TOKEN:-change-me-hook}
       ZLM_WEBHOOK_PORT: "8081"
