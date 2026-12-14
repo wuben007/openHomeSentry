@@ -60,6 +60,12 @@ services:
   oga:
     image: ${OGA_IMAGE:-wufei2019/open-ga:latest}
     container_name: ohs-full-oga
+    # Chromium 会 fork 大量子进程（renderer/gpu/utility）；主进程退出后没人回收，
+    # 容器里会堆出几十上百个孤儿进程挂到 PID 1 上，慢慢吃掉 CPU 和内存，
+    # 表现为「跑几小时后越来越卡、帧率骤降」。带上 init 由 tini 兜底回收。
+    init: true
+    # 浏览器偶尔崩掉后主进程会跟着退出，给一点退出宽限，避免误杀正在写的分片
+    stop_grace_period: 15s
     environment:
       TZ: Asia/Shanghai
       # 容器内没有 DPAPI/Keychain，重启后凭据库不会自动解锁，bridge 会因
