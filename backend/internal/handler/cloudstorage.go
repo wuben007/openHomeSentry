@@ -1,14 +1,12 @@
 package handler
 
 import (
-	"context"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
 
 	"vms/internal/cloudauth"
-	"vms/internal/model"
 	"vms/internal/storage"
 )
 
@@ -184,22 +182,7 @@ func (h *Handler) rebuildFactory(c *gin.Context) {
 	if h.factory == nil {
 		return
 	}
-	cred := func(provider string) (*model.StorageCredential, error) {
-		return h.cloudAuth.GetCredential(c.Request.Context(), provider)
-	}
-	saver := func(provider, access, refresh, driveID string, expires time.Time) {
-		cred, err := h.cloudAuth.GetCredential(context.Background(), provider)
-		if err != nil {
-			return
-		}
-		cred.AccessToken = access
-		cred.RefreshToken = refresh
-		cred.DriveID = driveID
-		cred.TokenExpires = expires
-		cred.LastSyncAt = time.Now()
-		_ = h.store.DB.Save(cred).Error
-	}
-	nf := storage.NewFactory(h.cfg, h.store.DB, cred, saver)
-	nf.Build(c.Request.Context())
-	h.SetFactory(nf)
+	// 必须原地重建：recorder/service/restore 持有的是本实例 Current 的方法值，
+	// new 一个新 Factory 再塞回 handler 会让它们继续读旧实例的 nil 适配器。
+	h.factory.Rebuild(c.Request.Context())
 }

@@ -36,12 +36,12 @@ const (
 	aliyunChunkSize = 4 * 1024 * 1024 // 4MB 分片
 
 	apiAliList     = "/adrive/v3/file/list"
-	apiAliCreate   = "/adrive/v3/file/create"
-	apiAliComplete = "/adrive/v3/file/complete"
+	apiAliCreate   = "/v2/file/create"
+	apiAliComplete = "/v2/file/complete"
 	apiAliDelete   = "/v2/file/delete"
 	apiAliGetFile  = "/v2/file/get"
 	apiAliDownload = "/v2/file/get_download_url"
-	apiAliSpace    = "/adrive/v1/user/getDriveInfo"
+	apiAliSpace    = "/v2/user/get" // 返回 default_drive_id；旧路径 /adrive/v1/user/getDriveInfo 已废弃(404)
 )
 
 // NewAliyunAdapter 创建阿里云盘适配器
@@ -142,6 +142,7 @@ func (a *AliyunAdapter) do(ctx context.Context, method, path string, body interf
 	req.Header.Set("Authorization", "Bearer "+a.AccessToken)
 	a.mu.RUnlock()
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Referer", "https://www.aliyundrive.com/")
 	resp, err := a.http.Do(req)
 	if err != nil {
 		return nil, err
@@ -191,16 +192,31 @@ func (a *AliyunAdapter) GetDriveInfo(ctx context.Context) error {
 	if parsed.DefaultDriveID != "" {
 		a.DriveID = parsed.DefaultDriveID
 	}
-	if parsed.RootFileID != "" && a.RootDirID == "" {
+	if parsed.RootFileID != "" && (a.RootDirID == "" || a.RootDirID == "root") {
 		a.RootDirID = parsed.RootFileID
 	}
+	// 把补全的 drive_id / root_file_id 回写数据库，避免每次启动重新探测
+	if parsed.DefaultDriveID != "" && a.onToken != nil {
+		a.onToken(a.AccessToken, a.RefreshToken, a.DriveID, a.tokenExpires)
+	}
 	return nil
+}
+
+// ensureDrive 确保 drive_id 已就绪
+// 阿里云盘 v3 接口在 drive_id 为空时会走「分享」分支并报
+// InvalidParameter.ShareId,DriveId: drive_id and share_id are mutually exclusive，
+// 所以任何列目录/上传动作前都必须先补全 drive_id。
+func (a *AliyunAdapter) ensureDrive(ctx context.Context) error {
+	if a.DriveID != "" {
+		return nil
+	}
+	return a.GetDriveInfo(ctx)
 }
 
 // ensureDir 递归确保目录存在，返回根目录 fileId（简化：所有文件上传到 RootDirID，
 // 目录层级通过文件名前缀体现，与 wopan adapter 行为一致，便于恢复扫描兼容）。
 func (a *AliyunAdapter) ensureDir(ctx context.Context, remoteDir string) (string, error) {
-	if a.RootDirID == "" {
+	if a.DriveID == "" || a.RootDirID == "" {
 		if err := a.GetDriveInfo(ctx); err != nil {
 			return "", err
 		}
@@ -338,12 +354,15 @@ func (a *AliyunAdapter) List(ctx context.Context, remoteDir string) ([]ObjectInf
 
 // ListDirByID 按目录 fileId 列出内容（恢复扫描递归用）
 func (a *AliyunAdapter) ListDirByID(ctx context.Context, dirID string) ([]ObjectInfo, error) {
+	if err := a.ensureDrive(ctx); err != nil {
+		return nil, err
+	}
 	out := make([]ObjectInfo, 0)
 	marker := ""
 	for {
 		body := map[string]interface{}{
 			"drive_id": a.DriveID, "parent_file_id": dirID, "limit": 200,
-			"order_by": "name", "order_direction": "ASC", "type": "all",
+			"order_by": "name", "order_direction": "ASC", "type": "",
 		}
 		if marker != "" {
 			body["marker"] = marker

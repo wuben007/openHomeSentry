@@ -48,7 +48,20 @@ export default function Playback() {
     }
   }
 
-  useEffect(() => { api.get('/streams').then((r: any) => setStreams(r || [])).catch(() => {}) }, [])
+  useEffect(() => {
+    api.get('/streams').then((r: any) => {
+      const list: Stream[] = r || []
+      setStreams(list)
+      // 自动选中：优先有开启录像的流，否则第一个
+      // 否则用户不手动选流时 streamID 为空，loadClips 直接 return，页面永远是空列表
+      setStreamID((prev) => {
+        if (prev) return prev
+        if (!list.length) return ''
+        const rec = list.find((s: any) => s.record_enabled)
+        return (rec || list[0]).id
+      })
+    }).catch(() => {})
+  }, [])
 
   useEffect(() => {
     if (!streamID) return
