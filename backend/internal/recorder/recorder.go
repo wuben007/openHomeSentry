@@ -28,7 +28,7 @@ import (
 // 流程：
 //  1. ZLM HTTP-FLV -> ffmpeg 实时转码（左上角烧录时间戳）并按 clip_duration_sec 切成小片，
 //     小片只落本地缓存（缓冲突发故障，掉电最多丢一小段）。
-//  2. 合成器把连续小片无损拼接成一整段档案（默认 5 片 = 10 分钟），
+//  2. 合成器把连续小片无损拼接成一整段档案（默认 30 片 = 30 分钟），
 //     文件名用起始时间命名，如 前门_20261214_160000.mp4。
 //  3. 档案上传云盘 UploadDir/流名称/日期/，建立索引后删除本地小片。
 type Recorder struct {
@@ -42,7 +42,7 @@ type Recorder struct {
 	zlm       *zlm.Client
 
 	mu    sync.Mutex
-	procs map[uuid.UUID]*exec.Cmd
+	procs map[uuid.UUID]*recording
 	// 文件稳定性检测：path -> {size, seenAt}
 	stable map[string]fileState
 	// 上传失败退避：archive path -> 下次重试时间
@@ -58,10 +58,52 @@ type fileState struct {
 	seenAt time.Time
 }
 
+// recording 保存一条录制进程的运行上下文，供自动看护判断「进程活着但不再出片」。
+type recording struct {
+	cmd       *exec.Cmd
+	streamID  string
+	started   time.Time
+	lastWrite time.Time
+	timeout   time.Duration
+	log       *ringLog
+}
+
+// ringLog 是 ffmpeg stderr 的环形缓冲：平时不占内存，进程退出/被看护重启时
+// 留下最后 16KB 现场，避免以前 stderr 直接丢到 /dev/null 无法排障。
+type ringLog struct {
+	mu  sync.Mutex
+	buf []byte
+	max int
+}
+
+func newRingLog(max int) *ringLog { return &ringLog{max: max} }
+
+func (l *ringLog) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := len(p)
+	if n > l.max {
+		p = p[n-l.max:]
+	}
+	if len(l.buf)+len(p) > l.max {
+		extra := len(l.buf) + len(p) - l.max
+		copy(l.buf, l.buf[extra:])
+		l.buf = l.buf[:len(l.buf)-extra]
+	}
+	l.buf = append(l.buf, p...)
+	return n, nil
+}
+
+func (l *ringLog) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return string(l.buf)
+}
+
 func New(cfg *config.Config, db *gorm.DB, adapter storage.Adapter, cache *storage.LocalCache, z *zlm.Client) *Recorder {
 	return &Recorder{
 		cfg: cfg, db: db, adapter: adapter, cache: cache, zlm: z,
-		procs: make(map[uuid.UUID]*exec.Cmd), stable: make(map[string]fileState),
+		procs: make(map[uuid.UUID]*recording), stable: make(map[string]fileState),
 		retry: make(map[string]time.Time), stop: make(chan struct{}),
 	}
 }
@@ -121,6 +163,20 @@ func (r *Recorder) Start() {
 		}
 	}()
 	go func() {
+		// 自动看护：进程还在但长时间不再写切片时重启 ffmpeg。
+		// 典型场景是 ZLM 的 HTTP-FLV 连接僵住，ffmpeg 既不退出也不产片。
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-r.stop:
+				return
+			case <-ticker.C:
+				r.watchdog()
+			}
+		}
+	}()
+	go func() {
 		// 合成 + 上传 + 失败重试
 		ticker := time.NewTicker(20 * time.Second)
 		defer ticker.Stop()
@@ -146,15 +202,15 @@ func (r *Recorder) Start() {
 			}
 		}
 	}()
-	log.Println("recorder started")
+	log.Println("recorder started (watchdog: 3x clip duration, min 180s)")
 }
 
 func (r *Recorder) Stop() {
 	close(r.stop)
 	r.mu.Lock()
-	for _, cmd := range r.procs {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
+	for _, rec := range r.procs {
+		if rec.cmd.Process != nil {
+			_ = rec.cmd.Process.Kill()
 		}
 	}
 	r.mu.Unlock()
@@ -185,10 +241,10 @@ func (r *Recorder) syncRecordings() {
 	}
 
 	r.mu.Lock()
-	for id, cmd := range r.procs {
+	for id, rec := range r.procs {
 		if !want[id] {
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
+			if rec.cmd.Process != nil {
+				_ = rec.cmd.Process.Kill()
 			}
 			delete(r.procs, id)
 		}
@@ -285,30 +341,110 @@ func (r *Recorder) startRecording(s model.Stream) {
 		pattern,
 	)
 	cmd := exec.Command("ffmpeg", args...)
-	// 不让 ffmpeg 继承 stdout/stderr，避免 daemon 卡住；崩溃原因看系统日志即可
 	cmd.Stdout = nil
-	cmd.Stderr = nil
+	// stderr 写进环形缓冲，平时不落盘；异常退出时打印尾部用于定位。
+	logBuf := newRingLog(16 * 1024)
+	cmd.Stderr = logBuf
 
+	timeout := time.Duration(3*clipSec) * time.Second
+	if timeout < 180*time.Second {
+		timeout = 180 * time.Second
+	}
+	rec := &recording{
+		cmd: cmd, streamID: s.StreamID, started: time.Now(),
+		lastWrite: time.Now(), timeout: timeout, log: logBuf,
+	}
 	r.mu.Lock()
-	r.procs[s.ID] = cmd
+	r.procs[s.ID] = rec
 	r.mu.Unlock()
 
 	if err := cmd.Start(); err != nil {
-		log.Printf("start recording %s failed: %v", s.StreamID, err)
+		log.Printf("start recording %s failed: %v (stderr: %s)", s.StreamID, err, logBuf.String())
 		r.mu.Lock()
 		delete(r.procs, s.ID)
 		r.mu.Unlock()
 		return
 	}
-	log.Printf("recording started: %s/%s (seg=%ds, burn_ts=%v)", s.App, s.StreamID, clipSec, r.cfg.Storage.BurnTimestamp)
+	log.Printf("recording started: %s/%s (seg=%ds, burn_ts=%v, watchdog=%s)",
+		s.App, s.StreamID, clipSec, r.cfg.Storage.BurnTimestamp, timeout)
 
 	go func() {
-		_ = cmd.Wait()
+		err := cmd.Wait()
 		r.mu.Lock()
 		delete(r.procs, s.ID)
 		r.mu.Unlock()
-		log.Printf("recording stopped: %s", s.StreamID)
+		if err != nil {
+			tail := logBuf.String()
+			if len(tail) > 1500 {
+				tail = tail[len(tail)-1500:]
+			}
+			log.Printf("recording exited: %s: %v; stderr tail: %s", s.StreamID, err, tail)
+		} else {
+			log.Printf("recording stopped: %s", s.StreamID)
+		}
 	}()
+}
+
+// latestSegmentWrite 返回该流当前所有本地切片中最新的写入时间。
+// ffmpeg 正在写的那片也会随写入不断更新 mtime，因此足以判断它是否还在出片。
+func (r *Recorder) latestSegmentWrite(streamID string) time.Time {
+	dir := filepath.Join(r.cache.Root, streamID)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return time.Time{}
+	}
+	var latest time.Time
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), "_seg.mp4") {
+			continue
+		}
+		if info, err := e.Info(); err == nil && info.ModTime().After(latest) {
+			latest = info.ModTime()
+		}
+	}
+	return latest
+}
+
+// watchdog 处理「ffmpeg 进程存活但不再写切片」的僵死连接。
+func (r *Recorder) watchdog() {
+	type entry struct {
+		id  uuid.UUID
+		rec *recording
+	}
+	r.mu.Lock()
+	items := make([]entry, 0, len(r.procs))
+	for id, rec := range r.procs {
+		items = append(items, entry{id: id, rec: rec})
+	}
+	r.mu.Unlock()
+
+	now := time.Now()
+	for _, it := range items {
+		rec := it.rec
+		last := r.latestSegmentWrite(rec.streamID)
+		r.mu.Lock()
+		// 文件全被清掉时 last 为零值，此时以进程启动时间作为「最后出片时间」，
+		// 超过看护周期仍无新片就重启；否则僵死进程会永远逃过检查。
+		if cur, ok := r.procs[it.id]; ok && cur == rec && !last.IsZero() && last.After(rec.lastWrite) {
+			rec.lastWrite = last
+		}
+		idle := now.Sub(rec.lastWrite)
+		stale := idle > rec.timeout && now.Sub(rec.started) > rec.timeout
+		if stale {
+			// 先更新时间，避免 Wait goroutine 清理前被重复 kill
+			rec.lastWrite = now
+		}
+		r.mu.Unlock()
+		if stale && rec.cmd.Process != nil {
+			tail := rec.log.String()
+			if len(tail) > 800 {
+				tail = tail[len(tail)-800:]
+			}
+			log.Printf("watchdog: %s 已 %.0fs 无新切片，重启录制进程；stderr tail: %s",
+				rec.streamID, idle.Seconds(), tail)
+			_ = rec.cmd.Process.Kill()
+		}
+	}
 }
 
 // segment 本地小片
@@ -328,11 +464,12 @@ func (r *Recorder) trackSegments() {
 		if !strings.HasSuffix(strings.ToLower(path), "_seg.mp4") {
 			return nil
 		}
+		r.mu.Lock()
 		st, ok := r.stable[path]
 		if !ok || st.size != info.Size() {
 			r.stable[path] = fileState{size: info.Size(), seenAt: time.Now()}
-			return nil
 		}
+		r.mu.Unlock()
 		return nil
 	})
 }
@@ -358,7 +495,10 @@ func (r *Recorder) loadSegments(streamID string, minAge time.Duration) []segment
 			continue
 		}
 		// 稳定性：大小两轮一致
-		if st, ok := r.stable[filepath.Join(dir, e.Name())]; !ok || st.size != info.Size() {
+		r.mu.Lock()
+		st, ok := r.stable[filepath.Join(dir, e.Name())]
+		r.mu.Unlock()
+		if !ok || st.size != info.Size() {
 			continue
 		}
 		base := strings.TrimSuffix(e.Name(), ".mp4")
@@ -390,17 +530,21 @@ func (r *Recorder) composeAndArchive(ctx context.Context) {
 	if err := r.db.Find(&streams).Error; err != nil {
 		return
 	}
-	clipSec := r.cfg.Storage.ClipDurationSec
-	if clipSec <= 0 {
-		clipSec = 120
-	}
 	want := r.cfg.Storage.ArchiveSegments
 	if want <= 0 {
-		want = 5
+		want = 30
 	}
-	maxGap := time.Duration(float64(clipSec)*1.8) * time.Second
 
 	for _, s := range streams {
+		// 每条流用自己的切片时长（可能不同于全局配置），否则分组与档案时长会算错
+		clipSec := s.ClipDurationSec
+		if clipSec <= 0 {
+			clipSec = r.cfg.Storage.ClipDurationSec
+		}
+		if clipSec <= 0 {
+			clipSec = 120
+		}
+		maxGap := time.Duration(float64(clipSec)*1.8) * time.Second
 		segs := r.loadSegments(s.StreamID, 12*time.Second)
 		if len(segs) == 0 {
 			continue
@@ -419,12 +563,15 @@ func (r *Recorder) composeAndArchive(ctx context.Context) {
 		groups = append(groups, cur)
 
 		for _, g := range groups {
-			// 满 N 片立即归档；不足 N 片时，等「最后一片已经结束 90 秒」再归档（断流/收工）
+			// 默认攒满 N 片（30 分钟）才上传。短暂停顿由自动看护重连，
+			// 不应把半段录像提前传上去；只有流下线/关闭录像，或长时间没有新片
+			// （超过 30 分钟，重连也失败）时才把残余切片归档。
 			ready := len(g) >= want
 			if !ready {
 				last := g[len(g)-1]
 				end := last.start.Add(time.Duration(clipSec) * time.Second)
-				ready = time.Since(end) > 90*time.Second
+				inactive := s.Status != "online" || !s.RecordEnabled
+				ready = inactive || time.Since(end) > 30*time.Minute
 			}
 			if !ready {
 				continue
@@ -442,6 +589,25 @@ func (r *Recorder) composeAndArchive(ctx context.Context) {
 
 // archive 合成一个档案 -> 建索引 -> 上传 -> 清理小片
 func (r *Recorder) archive(ctx context.Context, ad storage.Adapter, s model.Stream, segs []segment, clipSec int) error {
+	// 合成前剔除未写完/损坏的切片（如没有 moov atom 的文件）。
+	// 否则合成器会每 20 秒拿同一个坏片重试，日志刷屏且永远无法恢复。
+	valid := make([]segment, 0, len(segs))
+	for _, seg := range segs {
+		if probeDuration(seg.path) <= 0 {
+			log.Printf("recorder: 丢弃损坏切片 %s", seg.path)
+			_ = os.Remove(seg.path)
+			r.mu.Lock()
+			delete(r.stable, seg.path)
+			r.mu.Unlock()
+			continue
+		}
+		valid = append(valid, seg)
+	}
+	if len(valid) == 0 {
+		return fmt.Errorf("no valid segments")
+	}
+	segs = valid
+
 	start := segs[0].start
 	// 用最后一片的结束时间作为档案结束（近似，ffprobe 后再校正）
 	end := segs[len(segs)-1].start.Add(time.Duration(clipSec) * time.Second)
@@ -498,7 +664,10 @@ func (r *Recorder) retryPendingUploads(ctx context.Context, ad storage.Adapter) 
 		if clip.LocalPath == "" || !storage.FileExists(clip.LocalPath) {
 			continue
 		}
-		if next, ok := r.retry[clip.LocalPath]; ok && time.Now().Before(next) {
+		r.mu.Lock()
+		next, retrying := r.retry[clip.LocalPath]
+		r.mu.Unlock()
+		if retrying && time.Now().Before(next) {
 			continue
 		}
 		var s model.Stream
@@ -511,7 +680,9 @@ func (r *Recorder) retryPendingUploads(ctx context.Context, ad storage.Adapter) 
 			if clip.CreatedAt.Add(time.Hour).Before(time.Now()) {
 				delay = 10 * time.Minute
 			}
+			r.mu.Lock()
 			r.retry[clip.LocalPath] = time.Now().Add(delay)
+			r.mu.Unlock()
 			r.logThrottled(fmt.Sprintf("archive upload retry later: %v", err))
 		}
 	}
@@ -553,12 +724,14 @@ func (r *Recorder) uploadArchive(ctx context.Context, ad storage.Adapter, clip *
 		clip.SegmentCount, float64(fileSize(clip.LocalPath))/1024/1024, obj.Path)
 
 	// 清理本地小片与 sidecar，保留合成档案作本地热缓存（缓存 LRU 会淘汰）
+	r.mu.Lock()
 	for _, p := range readSidecar(clip.LocalPath) {
 		_ = os.Remove(p)
 		delete(r.stable, p)
 	}
-	_ = os.Remove(sidecarPath(clip.LocalPath))
 	delete(r.retry, clip.LocalPath)
+	r.mu.Unlock()
+	_ = os.Remove(sidecarPath(clip.LocalPath))
 	return nil
 }
 

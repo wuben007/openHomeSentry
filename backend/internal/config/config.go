@@ -59,7 +59,7 @@ type StorageConfig struct {
 	LocalCache      string
 	CacheMaxGB      int
 	ClipDurationSec int
-	// ArchiveSegments 合成一个云盘档案需要多少个切片（默认 5：120s × 5 = 10 分钟一段）
+	// ArchiveSegments 合成一个云盘档案需要的切片数（默认 30：60s 切片时约 30 分钟一段）
 	ArchiveSegments int
 	// BurnTimestamp 是否在录像画面左上角烧录时间戳（重新编码，CPU 占用略增）
 	BurnTimestamp bool
@@ -119,7 +119,7 @@ func Load() (*Config, error) {
 		Storage: StorageConfig{
 			Driver: env("STORAGE_DRIVER", "wopan"), LocalCache: env("STORAGE_LOCAL_CACHE", "./data/cache"),
 			CacheMaxGB: envInt("STORAGE_CACHE_MAX_GB", 20), ClipDurationSec: envInt("CLIP_DURATION_SECONDS", 120),
-			ArchiveSegments: envInt("RECORD_ARCHIVE_SEGMENTS", 5),
+			ArchiveSegments: envInt("RECORD_ARCHIVE_SEGMENTS", 30),
 			BurnTimestamp:   envBool("RECORD_BURN_TIMESTAMP", true),
 			EncodePreset:    env("RECORD_ENCODE_PRESET", "veryfast"),
 			RecordFPS:       envInt("RECORD_FPS", 8),
