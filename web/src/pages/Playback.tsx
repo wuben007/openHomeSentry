@@ -1,19 +1,28 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
-  Badge, Button, Card, Col, DatePicker, Empty, Row, Select, Segmented, Space,
-  Spin, Switch, Tag, Tooltip,
+  Button, Card, DatePicker, Empty, Segmented, Space, Spin, Switch, Tag, Tooltip, message,
 } from 'antd'
 import {
-  ClockCircleOutlined, CloudDownloadOutlined, PlayCircleOutlined,
-  ReloadOutlined, VideoCameraOutlined,
+  CameraOutlined, ClockCircleOutlined, CloudOutlined, LeftOutlined, PauseOutlined,
+  PlayCircleOutlined, ReloadOutlined, RightOutlined, VideoCameraOutlined,
+  ZoomInOutlined, ZoomOutOutlined,
 } from '@ant-design/icons'
 import dayjs, { Dayjs } from 'dayjs'
 import api, { withToken, Clip, Stream } from '../api/client'
 
-const { RangePicker } = DatePicker
+interface AIEvent {
+  id: string
+  stream_id: string
+  type: string
+  label: string
+  event_time: string
+  confidence: number
+  snapshot_url: string
+  clip_offset: number
+}
 
 const eventTypes = [
-  { value: '', label: '全部事件' },
+  { value: '', label: '全部' },
   { value: 'person', label: '人形' },
   { value: 'motion', label: '移动' },
   { value: 'continuous', label: '连续' },
@@ -24,39 +33,48 @@ const eventTypes = [
 ]
 
 const markerColor: Record<string, string> = {
-  motion: '#faad14', person: '#52c41a', region: '#ff4d4f',
-  line: '#fa541c', continuous: '#722ed1', face_known: '#1677ff', face_unknown: '#eb2f96',
+  motion: '#faad14', person: '#52c41a', region: '#ff4d4f', line: '#fa541c',
+  continuous: '#722ed1', face_known: '#1677ff', face_unknown: '#eb2f96',
+  vehicle: '#13c2c2',
 }
 
-function fmtDuration(sec: number) {
-  const s = Math.max(0, Math.round(sec || 0))
-  const h = Math.floor(s / 3600)
-  const m = Math.floor((s % 3600) / 60)
-  const ss = s % 60
-  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(ss).padStart(2, '0')}`
-    : `${m}:${String(ss).padStart(2, '0')}`
+const ZOOMS = [1, 2, 4, 8, 16]
+const ZOOM_LABEL = ['全天', '12 小时', '6 小时', '3 小时', '90 分钟']
+const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v))
+const hhmmss = (sec: number) => {
+  const s = ((Math.round(sec) % 86400) + 86400) % 86400
+  return `${String(Math.floor(s / 3600)).padStart(2, '0')}:${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`
 }
 
 export default function Playback() {
   const [streams, setStreams] = useState<Stream[]>([])
-  const [streamID, setStreamID] = useState<string>('')
-  const [dateRange, setDateRange] = useState<[Dayjs, Dayjs]>([dayjs().subtract(6, 'day').startOf('day'), dayjs().endOf('day')])
-  const [eventType, setEventType] = useState<string>('')
-  const [onlyAlert, setOnlyAlert] = useState(false)
+  const [streamID, setStreamID] = useState('')
+  const [date, setDate] = useState<Dayjs>(dayjs())
   const [clips, setClips] = useState<Clip[]>([])
-  const [total, setTotal] = useState(0)
+  const [events, setEvents] = useState<AIEvent[]>([])
   const [loading, setLoading] = useState(false)
+
   const [current, setCurrent] = useState<Clip | null>(null)
   const [playURL, setPlayURL] = useState('')
-  const [playMode, setPlayMode] = useState('')
-  const [progress, setProgress] = useState(0)
-  const [events, setEvents] = useState<any[]>([])
-  const [hoverTime, setHoverTime] = useState<number | null>(null)
-  const [hoverRatio, setHoverRatio] = useState(0)
-  // 时间轴上的叠加筛选（只影响标记与本段事件列表，不改变档案列表）
-  const [markerType, setMarkerType] = useState<string>('')
+  const [cursorSec, setCursorSec] = useState(12 * 3600)
+  const [anchorSec, setAnchorSec] = useState(12 * 3600)
+  const [zoomIdx, setZoomIdx] = useState(0)
+  const [dragPreview, setDragPreview] = useState<number | null>(null)
+  const [markerType, setMarkerType] = useState('')
   const [markerAlertOnly, setMarkerAlertOnly] = useState(false)
+  const [speed, setSpeed] = useState(1)
+  const [playing, setPlaying] = useState(false)
+
   const videoRef = useRef<HTMLVideoElement>(null)
+  const timelineRef = useRef<HTMLDivElement>(null)
+  const pendingSeekRef = useRef<number | null>(null)
+  const draggingRef = useRef(false)
+
+  const dayStart = useMemo(() => date.startOf('day'), [date])
+  const dayStartSec = dayStart.valueOf() / 1000
+  const span = 86400 / ZOOMS[zoomIdx]
+  const viewStart = clamp(anchorSec - span / 2, 0, 86400 - span)
+  const viewEnd = viewStart + span
 
   const streamName = useCallback((id: string) => streams.find((s) => s.id === id)?.name || '未命名流', [streams])
 
@@ -64,352 +82,380 @@ export default function Playback() {
     try {
       const list: Stream[] = await api.get('/streams')
       setStreams(list || [])
+      setStreamID((prev) => prev || (list || []).find((s) => s.record_enabled)?.id || (list || [])[0]?.id || '')
     } catch { /* 拦截器已提示 */ }
   }, [])
 
   useEffect(() => { void loadStreams() }, [loadStreams])
 
-  const loadClips = useCallback(async () => {
+  const loadDay = useCallback(async () => {
+    if (!streamID) return
     setLoading(true)
     try {
-      const r: any = await api.get('/clips', {
-        params: {
-          stream_id: streamID || undefined,
-          event_type: eventType || undefined,
-          only_alert: onlyAlert || undefined,
-          start: dateRange[0].startOf('day').toISOString(),
-          end: dateRange[1].endOf('day').toISOString(),
-          size: 200,
-        },
-      })
-      const items: Clip[] = r.items || []
+      const start = dayStart.toISOString()
+      const end = dayStart.add(1, 'day').toISOString()
+      const [cr, er]: any[] = await Promise.all([
+        api.get('/clips', { params: { stream_id: streamID, start, end, size: 200 } }),
+        api.get('/events', { params: { stream_id: streamID, start, end } }),
+      ])
+      const items: Clip[] = cr.items || []
       setClips(items)
-      setTotal(r.total || items.length)
-      // 默认选中最新一段，进入时间轴模式但等待用户点播放
-      setCurrent((prev) => {
-        if (prev && items.some((c) => c.id === prev.id)) return prev
-        return items[0] || null
-      })
+      setEvents(er || [])
     } finally {
       setLoading(false)
     }
-  }, [streamID, eventType, onlyAlert, dateRange])
+  }, [streamID, dayStart])
 
-  useEffect(() => { void loadClips() }, [loadClips])
+  useEffect(() => { void loadDay() }, [loadDay])
 
-  const openClip = useCallback(async (clip: Clip) => {
+  const locateClip = useCallback((sec: number): Clip | null => {
+    const target = dayStartSec + sec
+    return clips.find((c) => {
+      const s = dayjs(c.start_time).valueOf() / 1000
+      const e = dayjs(c.end_time).valueOf() / 1000
+      return target >= s - 0.5 && target < e + 0.5
+    }) || null
+  }, [clips, dayStartSec])
+
+  const openClip = useCallback(async (clip: Clip, offset: number) => {
+    pendingSeekRef.current = offset
     setCurrent(clip)
-    setProgress(0)
-    setHoverTime(null)
-    setEvents([])
+    setPlayURL('')
     try {
       const r: any = await api.get(`/clips/${clip.id}/play`)
-      setPlayURL(r.url)
-      setPlayMode(r.mode)
-      const evs: any = await api.get(`/clips/${clip.id}/events`)
-      setEvents(evs || [])
+      setPlayURL(r.url || '')
     } catch { /* 拦截器已提示 */ }
   }, [])
 
-  // 选中变化时加载播放地址（含默认选中）
-  useEffect(() => {
-    if (current) void openClip(current)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [current?.id])
-
-  // 按日期分组的归档列表
-  const grouped = useMemo(() => {
-    const map = new Map<string, Clip[]>()
-    for (const c of clips) {
-      const key = dayjs(c.start_time).format('YYYY-MM-DD')
-      if (!map.has(key)) map.set(key, [])
-      map.get(key)!.push(c)
+  const seekToTime = useCallback((sec: number) => {
+    const s = clamp(sec, 0, 86399)
+    const hit = locateClip(s)
+    setAnchorSec(s)
+    setCursorSec(s)
+    if (!hit) {
+      pendingSeekRef.current = null
+      message.info('该时刻没有录像')
+      return
     }
-    return Array.from(map.entries())
-  }, [clips])
+    const offset = clamp(dayStartSec + s - dayjs(hit.start_time).valueOf() / 1000, 0, hit.duration_sec - 0.1)
+    if (current?.id !== hit.id) {
+      void openClip(hit, offset)
+    } else if (videoRef.current) {
+      videoRef.current.currentTime = offset
+      videoRef.current.play().catch(() => {})
+    }
+  }, [locateClip, current, dayStartSec, openClip])
 
-  const stats = useMemo(() => {
-    const bytes = clips.reduce((a, c) => a + (c.size_bytes || 0), 0)
-    const secs = clips.reduce((a, c) => a + (c.duration_sec || 0), 0)
-    return { bytes, secs }
-  }, [clips])
+  const secFromPointer = (clientX: number) => {
+    const el = timelineRef.current
+    if (!el) return anchorSec
+    const rect = el.getBoundingClientRect()
+    const ratio = clamp((clientX - rect.left) / rect.width, 0, 1)
+    return viewStart + ratio * span
+  }
+
+  const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    draggingRef.current = true
+    e.currentTarget.setPointerCapture(e.pointerId)
+    const s = secFromPointer(e.clientX)
+    setDragPreview(s)
+    setAnchorSec(s)
+    setCursorSec(s)
+  }
+  const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!draggingRef.current) return
+    const s = secFromPointer(e.clientX)
+    setDragPreview(s)
+    setCursorSec(s)
+  }
+  const onPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!draggingRef.current) return
+    draggingRef.current = false
+    const s = secFromPointer(e.clientX)
+    setDragPreview(null)
+    seekToTime(s)
+  }
+
+  const onLoadedMetadata = () => {
+    const v = videoRef.current
+    if (!v) return
+    v.playbackRate = speed
+    if (pendingSeekRef.current !== null) {
+      v.currentTime = clamp(pendingSeekRef.current, 0, Math.max(0, v.duration - 0.2))
+      pendingSeekRef.current = null
+    }
+    v.play().then(() => setPlaying(true)).catch(() => setPlaying(false))
+  }
+
+  const onTimeUpdate = () => {
+    const v = videoRef.current
+    if (!v || !current) return
+    const abs = dayjs(current.start_time).valueOf() / 1000 + (v.currentTime || 0)
+    const sec = abs - dayStartSec
+    setCursorSec(sec)
+    if (sec < viewStart + span * 0.08 || sec > viewEnd - span * 0.08) {
+      setAnchorSec(sec)
+    }
+  }
+
+  const jump = (delta: number) => {
+    const v = videoRef.current
+    if (!v) return
+    v.currentTime = clamp(v.currentTime + delta, 0, Math.max(0, v.duration - 0.2))
+  }
+
+  const togglePlay = () => {
+    const v = videoRef.current
+    if (!v) return
+    if (v.paused) v.play().then(() => setPlaying(true)).catch(() => {})
+    else { v.pause(); setPlaying(false) }
+  }
+
+  const cycleSpeed = () => {
+    const next = speed >= 2 ? 0.5 : speed >= 1.5 ? 2 : speed >= 1.25 ? 1.5 : speed >= 1 ? 1.25 : 1
+    setSpeed(next)
+    if (videoRef.current) videoRef.current.playbackRate = next
+  }
+
+  const snapshot = () => {
+    const v = videoRef.current
+    if (!v || !v.videoWidth) { message.warning('画面尚未加载'); return }
+    const canvas = document.createElement('canvas')
+    canvas.width = v.videoWidth
+    canvas.height = v.videoHeight
+    canvas.getContext('2d')!.drawImage(v, 0, 0)
+    const a = document.createElement('a')
+    a.href = canvas.toDataURL('image/png')
+    a.download = `snapshot_${date.format('YYYYMMDD')}_${hhmmss(cursorSec).replace(/:/g, '')}.png`
+    a.click()
+  }
+
+  const pip = async () => {
+    const v = videoRef.current
+    if (!v) return
+    try {
+      if (document.pictureInPictureElement) await document.exitPictureInPicture()
+      else await (v as any).requestPictureInPicture()
+    } catch { message.warning('浏览器不支持画中画') }
+  }
 
   const visibleEvents = useMemo(() => events.filter((ev) =>
-    (!markerType || ev.type === markerType) && (!markerAlertOnly || current?.is_alert)
-  ), [events, markerType, markerAlertOnly, current])
+    (!markerType || ev.type === markerType) &&
+    (!markerAlertOnly || clips.some((c) => {
+      const t = dayjs(ev.event_time).valueOf() / 1000
+      const s = dayjs(c.start_time).valueOf() / 1000
+      return t >= s && t < s + c.duration_sec && c.is_alert
+    }))
+  ), [events, markerType, markerAlertOnly, clips])
 
-  // 雪碧图裁剪位置
-  const spriteFrame = () => {
-    if (!current?.sprite_url || !current.sprite_frames || hoverTime === null) return null
-    const interval = current.sprite_interval || (current.duration_sec / current.sprite_frames)
-    const idx = Math.min(current.sprite_frames - 1, Math.max(0, Math.floor(hoverTime / interval)))
-    const cols = current.sprite_cols || 5
-    const col = idx % cols
-    const row = Math.floor(idx / cols)
-    return {
-      bg: withToken(`/api/v1/snapshot/${current.sprite_url}`),
-      pos: `${-col * current.sprite_frame_w}px ${-row * current.sprite_frame_h}px`,
-      size: `${cols * current.sprite_frame_w}px ${Math.ceil(current.sprite_frames / cols) * current.sprite_frame_h}px`,
-      w: current.sprite_frame_w,
-      h: current.sprite_frame_h,
-    }
-  }
+  const dayBytes = clips.reduce((a, c) => a + (c.size_bytes || 0), 0)
+  const daySecs = clips.reduce((a, c) => a + (c.duration_sec || 0), 0)
 
-  const seekTo = (ratio: number) => {
-    if (!current || !videoRef.current) return
-    const r = Math.min(1, Math.max(0, ratio))
-    setProgress(r)
-    videoRef.current.currentTime = r * (current.duration_sec || 1)
-    videoRef.current.play().catch(() => {})
-  }
+  // 时间刻度
+  const tickStep = span <= 3 * 3600 ? 900 : span <= 6 * 3600 ? 1800 : span <= 12 * 3600 ? 3600 : 7200
+  const ticks: number[] = []
+  for (let t = Math.ceil(viewStart / tickStep) * tickStep; t <= viewEnd; t += tickStep) ticks.push(t)
 
-  const onTimelineClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    const rect = e.currentTarget.getBoundingClientRect()
-    seekTo((e.clientX - rect.left) / rect.width)
-  }
+  const pct = (sec: number) => ((sec - viewStart) / span) * 100
 
   return (
     <div>
       <div className="page-header" style={{ display: 'flex', alignItems: 'baseline', gap: 12, flexWrap: 'wrap' }}>
         <h1 className="page-title" style={{ margin: 0 }}>录像回放</h1>
         <span style={{ color: '#8c8c8c', fontSize: 13 }}>
-          云盘已归档 {total} 段 · 总时长 {fmtDuration(stats.secs)} · 占用 {(stats.bytes / 1024 / 1024 / 1024).toFixed(2)} GB
+          当天 {clips.length} 段 · {Math.round(daySecs / 60)} 分钟 · {(dayBytes / 1048576).toFixed(1)} MB
         </span>
       </div>
 
-      <Row gutter={16}>
-        {/* 左：已归档视频列表 + 筛选 */}
-        <Col xs={24} lg={9} xl={8}>
-          <Card
-            size="small"
-            title={<Space><VideoCameraOutlined /><span>存储的视频</span></Space>}
-            extra={<Button size="small" icon={<ReloadOutlined />} onClick={() => void loadClips()} loading={loading}>刷新</Button>}
-            style={{ marginBottom: 12 }}
-          >
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <Select
-                placeholder="全部视频流"
-                value={streamID || undefined}
-                onChange={(v) => setStreamID(v || '')}
-                allowClear
-                options={streams.map((s) => ({ value: s.id, label: s.name }))}
-              />
-              <RangePicker
-                value={dateRange}
-                onChange={(v) => { if (v && v[0] && v[1]) setDateRange([v[0], v[1]]) }}
-                style={{ width: '100%' }}
-                allowClear={false}
-              />
-              <div style={{ display: 'flex', gap: 8 }}>
-                <Select
-                  value={eventType}
-                  onChange={setEventType}
-                  options={eventTypes}
-                  style={{ flex: 1 }}
-                />
-                <Tooltip title="只显示包含告警事件的档案">
-                  <span style={{ display: 'flex', alignItems: 'center', gap: 6, whiteSpace: 'nowrap' }}>
-                    <Switch size="small" checked={onlyAlert} onChange={setOnlyAlert} />
-                    <span style={{ fontSize: 12, color: '#666' }}>仅告警</span>
-                  </span>
-                </Tooltip>
-              </div>
+      <div className="pb-layout">
+        {/* 左：视频流 + 日期 + 筛选 */}
+        <div className="pb-side">
+          <Card size="small" title={<Space><VideoCameraOutlined /><span>视频流</span></Space>} styles={{ body: { padding: 8 } }}>
+            <div className="pb-stream-list">
+              {streams.length === 0 && <div className="pb-empty-mini">没有视频流</div>}
+              {streams.map((s) => (
+                <div
+                  key={s.id}
+                  className={`pb-stream ${streamID === s.id ? 'active' : ''}`}
+                  onClick={() => { setStreamID(s.id); setCurrent(null); setPlayURL('') }}
+                >
+                  <span className={`pb-dot ${s.status === 'online' ? 'on' : ''}`} />
+                  <span className="pb-stream-name">{s.name}</span>
+                  {s.record_enabled ? <Tag color="blue" style={{ margin: 0 }}>录像</Tag> : <Tag style={{ margin: 0 }}>未录</Tag>}
+                </div>
+              ))}
             </div>
           </Card>
 
-          <Card size="small" styles={{ body: { padding: 8, maxHeight: 'calc(100vh - 320px)', overflowY: 'auto', minHeight: 320 } }}>
-            {loading ? (
-              <div style={{ textAlign: 'center', padding: 40 }}><Spin /></div>
-            ) : grouped.length === 0 ? (
-              <Empty description="所选条件下没有归档视频" image={Empty.PRESENTED_IMAGE_SIMPLE} />
-            ) : (
-              grouped.map(([date, items]) => (
-                <div key={date}>
-                  <div className="archive-date">
-                    <span>{dayjs(date).format('MM-DD')}</span>
-                    <span className="archive-date-week">{['周日', '周一', '周二', '周三', '周四', '周五', '周六'][dayjs(date).day()]}</span>
-                    <span className="archive-date-count">{items.length} 段</span>
-                  </div>
-                  {items.map((c) => {
-                    const active = current?.id === c.id
-                    return (
-                      <div
-                        key={c.id}
-                        className={`archive-item ${active ? 'active' : ''}`}
-                        onClick={() => setCurrent(c)}
-                      >
-                        <div className="archive-thumb">
-                          {c.snap_url ? (
-                            <img
-                              src={withToken(c.snap_url.startsWith('http') ? c.snap_url : `/api/v1/snapshot/${c.snap_url}`)}
-                              alt=""
-                              onError={(e) => { (e.target as HTMLImageElement).style.visibility = 'hidden' }}
-                            />
-                          ) : <VideoCameraOutlined style={{ color: '#bfbfbf' }} />}
-                          {c.is_alert && <span className="archive-alert-dot" />}
-                        </div>
-                        <div className="archive-meta">
-                          <div className="archive-time">
-                            {dayjs(c.start_time).format('HH:mm:ss')} - {dayjs(c.end_time).format('HH:mm:ss')}
-                          </div>
-                          <div className="archive-sub">
-                            <span>{streamName(c.stream_id)}</span>
-                            <span>·</span>
-                            <span>{fmtDuration(c.duration_sec)}</span>
-                            <span>·</span>
-                            <span>{(c.size_bytes / 1024 / 1024).toFixed(1)} MB</span>
-                          </div>
-                        </div>
-                        <PlayCircleOutlined className="archive-play" />
-                      </div>
-                    )
-                  })}
-                </div>
-              ))
-            )}
+          <Card size="small" title={<Space><ClockCircleOutlined /><span>日期</span></Space>} style={{ marginTop: 12 }} styles={{ body: { padding: 10 } }}>
+            <div className="pb-datebar">
+              <Button size="small" icon={<LeftOutlined />} onClick={() => setDate((d) => d.subtract(1, 'day'))} />
+              <DatePicker
+                size="small"
+                value={date}
+                onChange={(v) => { if (v) { setDate(v); setCurrent(null); setPlayURL('') } }}
+                allowClear={false}
+                style={{ flex: 1, minWidth: 0 }}
+              />
+              <Button size="small" icon={<RightOutlined />} onClick={() => setDate((d) => d.add(1, 'day'))} disabled={date.isSame(dayjs(), 'day')} />
+            </div>
+            <Segmented
+              size="small"
+              block
+              value="cloud"
+              options={[
+                { value: 'cloud', label: '云录像' },
+                { value: 'local', label: '卡录像', disabled: true },
+              ]}
+              onChange={() => {}}
+              style={{ marginTop: 10 }}
+            />
           </Card>
-        </Col>
 
-        {/* 右：时间轴回放 */}
-        <Col xs={24} lg={15} xl={16}>
-          <Card
-            size="small"
-            title={
-              current ? (
-                <Space size={8} wrap>
-                  <ClockCircleOutlined />
-                  <span>{dayjs(current.start_time).format('YYYY-MM-DD HH:mm:ss')}</span>
-                  <Tag>{streamName(current.stream_id)}</Tag>
-                  {current.is_alert && <Tag color="red">告警片段</Tag>}
+          <Card size="small" title={<Space><CloudOutlined /><span>事件筛选</span></Space>} style={{ marginTop: 12 }} styles={{ body: { padding: 10 } }}>
+            <div className="pb-filter-legend">
+              {eventTypes.filter((e) => e.value).map((e) => (
+                <div key={e.value} className="pb-legend-row">
+                  <span className="pb-legend-dot" style={{ background: markerColor[e.value] || '#8c8c8c' }} />
+                  <span>{e.label}</span>
+                </div>
+              ))}
+            </div>
+            <Segmented
+              size="small"
+              block
+              value={markerType}
+              onChange={(v) => setMarkerType(String(v))}
+              options={eventTypes}
+              style={{ marginTop: 10 }}
+            />
+            <div className="pb-alert-switch">
+              <span>只看告警录像</span>
+              <Switch size="small" checked={markerAlertOnly} onChange={setMarkerAlertOnly} />
+            </div>
+          </Card>
+        </div>
+
+        {/* 右：播放器 + 时间轴 */}
+        <div className="pb-main">
+          <Card size="small" styles={{ body: { padding: 12 } }}>
+            <div className="player-wrap">
+              {playURL ? (
+                <video
+                  ref={videoRef}
+                  src={withToken(playURL)}
+                  controls
+                  playsInline
+                  onLoadedMetadata={onLoadedMetadata}
+                  onTimeUpdate={onTimeUpdate}
+                  onPlay={() => setPlaying(true)}
+                  onPause={() => setPlaying(false)}
+                  onEnded={() => setPlaying(false)}
+                />
+              ) : (
+                <div className="pb-video-empty">
+                  {loading ? <Spin /> : (
+                    <div style={{ textAlign: 'center', color: '#8c8c8c' }}>
+                      <PlayCircleOutlined style={{ fontSize: 44, opacity: .5 }} />
+                      <div style={{ marginTop: 8 }}>在时间轴上点击有录像的区段开始回放</div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* 播放控制 */}
+            <div className="pb-controls">
+              <Button size="small" type="text" icon={playing ? <PauseOutlined /> : <PlayCircleOutlined />} onClick={togglePlay} title={playing ? '暂停' : '播放'} />
+              <Button size="small" type="text" onClick={() => jump(-10)} title="后退 10 秒">-10s</Button>
+              <Button size="small" type="text" onClick={() => jump(10)} title="前进 10 秒">+10s</Button>
+              <Button size="small" type="text" onClick={cycleSpeed} title="切换倍速">{speed}x</Button>
+              <span className="pb-controls-time">{hhmmss(cursorSec)}</span>
+              <div style={{ flex: 1 }} />
+              <Button size="small" type="text" icon={<CameraOutlined />} onClick={snapshot} title="截图" />
+              <Button size="small" type="text" onClick={() => void pip()} title="画中画">画中画</Button>
+              <Button size="small" type="text" icon={<ReloadOutlined />} onClick={() => void loadDay()} title="刷新" />
+            </div>
+
+            {/* 24 小时时间轴 */}
+            <div className="pb-timeline">
+              <div className="pb-timeline-head">
+                <Space size={6}>
+                  <Button size="small" type="text" icon={<ZoomOutOutlined />} disabled={zoomIdx >= ZOOMS.length - 1} onClick={() => setZoomIdx((i) => clamp(i + 1, 0, ZOOMS.length - 1))} />
+                  <span className="pb-zoom-label">{ZOOM_LABEL[zoomIdx]}</span>
+                  <Button size="small" type="text" icon={<ZoomInOutlined />} disabled={zoomIdx === 0} onClick={() => setZoomIdx((i) => clamp(i - 1, 0, ZOOMS.length - 1))} />
                 </Space>
-              ) : '时间轴回放'
-            }
-            extra={current && (
-              <Space size={8}>
-                <span style={{ fontSize: 12, color: '#8c8c8c' }}>
-                  {playMode === 'direct' ? '云盘直链秒开' : '预拉取回源'}
-                </span>
-              </Space>
-            )}
-          >
-            {current ? (
-              <>
-                <div className="player-wrap">
-                  {playURL ? (
-                    <video
-                      ref={videoRef}
-                      src={withToken(playURL)}
-                      controls
-                      autoPlay
-                      onTimeUpdate={(e) => setProgress((e.currentTarget.currentTime || 0) / (current.duration_sec || 1))}
-                      onEnded={() => setProgress(1)}
-                    />
-                  ) : (
-                    <div style={{ width: '100%', height: '100%', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                      <Spin />
-                    </div>
+                <Space size={10}>
+                  <span className="pb-hint">拖动定位 · 点击跳转</span>
+                  {(current || dragPreview !== null) && (
+                    <Tag color="red" style={{ margin: 0, fontVariantNumeric: 'tabular-nums' }}>{hhmmss(dragPreview ?? cursorSec)}</Tag>
                   )}
-                </div>
+                </Space>
+              </div>
 
-                {/* 叠加在时间轴上的筛选条件 */}
-                <div className="timeline-filters">
-                  <Segmented
-                    size="small"
-                    value={markerType}
-                    onChange={(v) => setMarkerType(String(v))}
-                    options={eventTypes.map((e) => ({ value: e.value, label: e.label }))}
-                  />
-                  <Space size={6} style={{ marginLeft: 'auto' }}>
-                    <span style={{ fontSize: 12, color: '#8c8c8c' }}>仅告警标记</span>
-                    <Switch size="small" checked={markerAlertOnly} onChange={setMarkerAlertOnly} />
-                  </Space>
-                </div>
+              <div className="pb-ticks">
+                {ticks.map((t) => (
+                  <div key={t} className="pb-tick" style={{ left: `${pct(t)}%` }}>
+                    <span>{hhmmss(t).slice(0, 5)}</span>
+                  </div>
+                ))}
+              </div>
 
-                <div className="timeline-wrap">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: '#888', marginBottom: 4 }}>
-                    <span>{dayjs(current.start_time).format('HH:mm:ss')}</span>
-                    <span>{dayjs(current.end_time).format('HH:mm:ss')}（{fmtDuration(current.duration_sec)}）</span>
-                  </div>
-                  <div className="timeline-bar-wrap">
-                    {(() => {
-                      const f = spriteFrame()
-                      return f ? (
-                        <div className="timeline-preview" style={{
-                          left: `${Math.min(Math.max(hoverRatio * 100, 8), 92)}%`,
-                          width: f.w, height: f.h,
-                          backgroundImage: `url(${f.bg})`,
-                          backgroundPosition: f.pos,
-                          backgroundSize: f.size,
-                        }} />
-                      ) : null
-                    })()}
-                    <div
-                      className="timeline-bar"
-                      onClick={onTimelineClick}
-                      onMouseMove={(e) => {
-                        const rect = e.currentTarget.getBoundingClientRect()
-                        const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width))
-                        setHoverRatio(ratio)
-                        setHoverTime(ratio * current.duration_sec)
-                      }}
-                      onMouseLeave={() => setHoverTime(null)}
-                    >
-                      <div className="timeline-fill" style={{ width: `${Math.min(progress * 100, 100)}%` }} />
-                      {visibleEvents.map((ev, i) => (
-                        <div
-                          key={i}
-                          className="timeline-marker"
-                          style={{
-                            left: `${Math.min((ev.clip_offset / (current.duration_sec || 1)) * 100, 99.5)}%`,
-                            background: markerColor[ev.type] || '#8c8c8c',
-                            width: 1.5,
-                          }}
-                          title={`${ev.label || ev.type} @ ${dayjs(current.start_time).add(ev.clip_offset, 'second').format('HH:mm:ss')}`}
-                        />
-                      ))}
-                    </div>
-                  </div>
-                  {hoverTime !== null && (
-                    <div style={{ fontSize: 12, color: '#1677ff', marginTop: 4 }}>
-                      指向 {dayjs(current.start_time).add(hoverTime, 'second').format('HH:mm:ss')}（第 {hoverTime.toFixed(1)} 秒）
-                    </div>
-                  )}
-                </div>
+              <div
+                ref={timelineRef}
+                className={`pb-timeline-track ${draggingRef.current ? 'dragging' : ''}`}
+                onPointerDown={onPointerDown}
+                onPointerMove={onPointerMove}
+                onPointerUp={onPointerUp}
+                onPointerCancel={() => { draggingRef.current = false; setDragPreview(null) }}
+              >
+                {/* 录像段色块 */}
+                {clips.map((c) => {
+                  const s = dayjs(c.start_time).valueOf() / 1000 - dayStartSec
+                  const e = dayjs(c.end_time).valueOf() / 1000 - dayStartSec
+                  if (e < viewStart || s > viewEnd) return null
+                  const left = pct(Math.max(s, viewStart))
+                  const width = pct(Math.min(e, viewEnd)) - left
+                  return (
+                    <Tooltip key={c.id} title={`${hhmmss(s)} - ${hhmmss(e)} · ${Math.round(c.duration_sec / 60)} 分钟${c.is_alert ? ' · 告警' : ''}`}>
+                      <div
+                        className={`pb-clip-block ${c.is_alert ? 'alert' : ''} ${current?.id === c.id ? 'active' : ''}`}
+                        style={{ left: `${left}%`, width: `${width}%` }}
+                      />
+                    </Tooltip>
+                  )
+                })}
 
-                <div className="event-list">
-                  <div className="event-list-title">
-                    本段时间内的分析事件 {visibleEvents.length > 0 && <span>（点击可跳转）</span>}
-                  </div>
-                  {visibleEvents.length === 0 ? (
-                    <div style={{ color: '#bfbfbf', fontSize: 12, padding: '8px 0' }}>没有符合筛选条件的事件</div>
-                  ) : (
-                    <Space wrap size={8}>
-                      {visibleEvents.map((ev, i) => (
-                        <Badge key={i} color={markerColor[ev.type] || '#8c8c8c'}>
-                          <div className="event-chip" onClick={() => seekTo(ev.clip_offset / (current.duration_sec || 1))}>
-                            <span style={{ color: markerColor[ev.type] || '#8c8c8c' }}>{ev.label || ev.type}</span>
-                            <span style={{ color: '#8c8c8c' }}>{dayjs(current.start_time).add(ev.clip_offset, 'second').format('HH:mm:ss')}</span>
-                          </div>
-                        </Badge>
-                      ))}
-                    </Space>
-                  )}
-                </div>
+                {/* 事件彩色标记 */}
+                {visibleEvents.map((ev) => {
+                  const t = dayjs(ev.event_time).valueOf() / 1000 - dayStartSec
+                  if (t < viewStart || t > viewEnd) return null
+                  const color = markerColor[ev.type] || '#8c8c8c'
+                  return (
+                    <Tooltip key={ev.id} title={`${ev.label || ev.type} · ${hhmmss(t)}`}>
+                      <div
+                        className="pb-event-mark"
+                        style={{ left: `${pct(t)}%`, background: color }}
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => { e.stopPropagation(); seekToTime(t) }}
+                      />
+                    </Tooltip>
+                  )
+                })}
 
-                {current.cloud_path && (
-                  <div style={{ marginTop: 10, fontSize: 12, color: '#8c8c8c' }}>
-                    <CloudDownloadOutlined style={{ marginRight: 4 }} />
-                    云盘文件：{current.cloud_path}
-                    {current.segment_count ? ` · ${current.segment_count} 个切片合成` : ''}
-                  </div>
-                )}
-              </>
-            ) : (
-              <Empty description="从左侧选择一段已归档视频开始回放" style={{ padding: '60px 0' }} />
-            )}
+                {/* 当前播放指针 */}
+                <div className="pb-playhead" style={{ left: `${pct(cursorSec)}%` }}>
+                  <div className="pb-playhead-label">{hhmmss(cursorSec)}</div>
+                </div>
+              </div>
+
+              {clips.length === 0 && !loading && (
+                <div className="pb-no-data">当天该视频流没有录像（录像每 30 分钟合成上传一次）</div>
+              )}
+            </div>
           </Card>
-        </Col>
-      </Row>
+        </div>
+      </div>
     </div>
   )
 }
