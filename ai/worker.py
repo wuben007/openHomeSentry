@@ -85,7 +85,9 @@ class MotionDetector:
     def detect(self, frame: np.ndarray) -> List[Dict]:
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         gray = cv2.GaussianBlur(gray, (21, 21), 0)
-        if self.prev_gray is None:
+        # 单例跨流/跨分辨率复用：尺寸变化时必须重置基准帧，
+        # 否则 cv2.absdiff 形状不匹配直接抛异常（OpenCV 5.x 不再容忍）。
+        if self.prev_gray is None or self.prev_gray.shape != gray.shape:
             self.prev_gray = gray
             return []
         diff = cv2.absdiff(self.prev_gray, gray)
@@ -109,32 +111,107 @@ class MotionDetector:
         return events
 
 
+COCO_CLASSES = ["person","bicycle","car","motorcycle","airplane","bus","train","truck","boat","traffic light",
+                "fire hydrant","stop sign","parking meter","bench","bird","cat","dog","horse","sheep","cow",
+                "elephant","bear","zebra","giraffe","backpack","umbrella","handbag","tie","suitcase","frisbee",
+                "skis","snowboard","sports ball","kite","baseball bat","baseball glove","skateboard","surfboard",
+                "tennis racket","bottle","wine glass","cup","fork","knife","spoon","bowl","banana","apple",
+                "sandwich","orange","broccoli","carrot","hot dog","pizza","donut","cake","chair","couch",
+                "potted plant","bed","dining table","toilet","tv","laptop","mouse","remote","keyboard","cell phone",
+                "microwave","oven","toaster","sink","refrigerator","book","clock","vase","scissors","teddy bear",
+                "hair drier","toothbrush"]
+
+
 class YOLODetector:
-    """YOLO 目标检测（支持 ultralytics 或 OpenCV DNN）"""
+    """YOLO 目标检测：优先 ultralytics(.pt)，否则 OpenCV DNN 加载 ONNX。
+    容器内只有 opencv-python-headless（无 ultralytics/torch），实际走 ONNX 分支。
+    YOLOv8 ONNX 输出 [1, 84, 8400] = 4 框参数 + 80 类分数，需转置 + NMS。
+    """
     def __init__(self, model_path: str, conf=0.5):
         self.conf = conf
         self.model = None
+        self.net = None
         self.backend = None
+        self.input_size = 640
         if os.path.exists(model_path):
+            if model_path.endswith(".pt"):
+                try:
+                    from ultralytics import YOLO
+                    self.model = YOLO(model_path)
+                    self.backend = "ultralytics"
+                    logger.info(f"YOLO loaded via ultralytics: {model_path}")
+                    return
+                except ImportError:
+                    logger.warning("ultralytics 未安装，尝试 ONNX 分支（请将 .pt 导出为 .onnx）")
+                    return
             try:
-                from ultralytics import YOLO
-                self.model = YOLO(model_path)
-                self.backend = "ultralytics"
-                logger.info(f"YOLO loaded via ultralytics: {model_path}")
-            except ImportError:
-                self._load_opencv_dnn(model_path)
+                self.net = cv2.dnn.readNetFromONNX(model_path)
+                self.backend = "onnx"
+                logger.info(f"YOLO loaded via OpenCV DNN(ONNX): {model_path}")
+            except Exception as e:
+                logger.warning(f"ONNX 模型加载失败 {model_path}: {e}, object detection disabled")
         else:
             logger.warning(f"YOLO model not found: {model_path}, object detection disabled")
 
-    def _load_opencv_dnn(self, model_path):
-        weights = model_path
-        config = model_path.replace(".onnx", ".cfg").replace(".weights", ".cfg")
-        if os.path.exists(config):
-            self.net = cv2.dnn.readNetFromDarknet(config, weights)
-            self.backend = "opencv_dnn"
-            layer_names = self.net.getLayerNames()
-            self.output_layers = [layer_names[i-1] for i in self.net.getUnconnectedOutLayers().flatten()]
-            logger.info(f"YOLO loaded via OpenCV DNN: {model_path}")
+    def _detect_onnx(self, frame: np.ndarray, target_classes: Optional[List[str]] = None) -> List[Dict]:
+        h, w = frame.shape[:2]
+        s = self.input_size
+        # letterbox: 保持比例缩放到 640，避免拉伸导致框偏移
+        r = min(s / w, s / h)
+        nw, nh = int(w * r), int(h * r)
+        resized = cv2.resize(frame, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        canvas = np.zeros((s, s, 3), dtype=np.uint8)
+        canvas[:nh, :nw] = resized
+        blob = cv2.dnn.blobFromImage(canvas, 1.0/255.0, (s, s), (0,0,0), swapRB=True, crop=False)
+        self.net.setInput(blob)
+        out = self.net.forward()
+        pred = out[0] if out.ndim == 3 else out
+        # 兼容两种 YOLO ONNX 输出：
+        #   YOLOv8: [1, 84, 8400]  -> [8400, 84]，84 = 4框 + 80类（无 obj 位）
+        #   YOLOv5: [1, 25200, 85] -> 已是 [N, 85]，85 = 4框 + 1 obj + 80类
+        if pred.shape[0] < pred.shape[1]:
+            pred = pred.T                      # v8: [8400, 84]
+        ncols = pred.shape[1]
+        v5 = (ncols == 85)                     # v5 有额外 obj 列
+        boxes, confs, class_ids = [], [], []
+        for row in pred:
+            cx, cy, bw, bh = row[:4]
+            if v5:
+                obj = float(row[4])
+                scores = row[5:]
+                if obj < self.conf: continue
+            else:
+                obj = 1.0
+                scores = row[4:]
+            if len(scores) <= 0: continue
+            cid = int(np.argmax(scores))
+            conf = float(scores[cid]) * obj
+            if conf < self.conf: continue
+            label = COCO_CLASSES[cid] if cid < len(COCO_CLASSES) else str(cid)
+            if target_classes and label not in target_classes: continue
+            # 还原到原图坐标（去掉 letterbox 留白）
+            x1 = (cx - bw/2 - (s-nw)/2) / r
+            y1 = (cy - bh/2 - (s-nh)/2) / r
+            x2 = (cx + bw/2 - (s-nw)/2) / r
+            y2 = (cy + bh/2 - (s-nh)/2) / r
+            x1, y1 = max(0, x1), max(0, y1)
+            x2, y2 = min(w, x2), min(h, y2)
+            if x2 <= x1 or y2 <= y1: continue
+            boxes.append([x1, y1, x2-x1, y2-y1])
+            confs.append(conf)
+            class_ids.append(cid)
+        results = []
+        if boxes:
+            idxs = cv2.dnn.NMSBoxes(boxes, confs, self.conf, 0.45)
+            if len(idxs) > 0:
+                for i in idxs.flatten():
+                    x, y, bw, bh = boxes[i]
+                    results.append({
+                        "label": COCO_CLASSES[class_ids[i]] if class_ids[i] < len(COCO_CLASSES) else str(class_ids[i]),
+                        "confidence": confs[i],
+                        "bbox": [x/w, y/h, bw/w, bh/h],
+                    })
+        return results
 
     def detect(self, frame: np.ndarray, target_classes: Optional[List[str]] = None) -> List[Dict]:
         if self.backend == "ultralytics":
@@ -153,33 +230,8 @@ class YOLODetector:
                         "bbox": [x1/w, y1/h, (x2-x1)/w, (y2-y1)/h],
                     })
             return out
-        elif self.backend == "opencv_dnn":
-            h, w = frame.shape[:2]
-            blob = cv2.dnn.blobFromImage(frame, 0.00392, (416,416), (0,0,0), True, crop=False)
-            self.net.setInput(blob)
-            outputs = self.net.forward(self.output_layers)
-            out = []
-            coco = ["person","bicycle","car","motorcycle","airplane","bus","train","truck","boat","traffic light",
-                    "fire hydrant","stop sign","parking meter","bench","bird","cat","dog","horse","sheep","cow",
-                    "elephant","bear","zebra","giraffe","backpack","umbrella","handbag","tie","suitcase","frisbee",
-                    "skis","snowboard","sports ball","kite","baseball bat","baseball glove","skateboard","surfboard",
-                    "tennis racket","bottle","wine glass","cup","fork","knife","spoon","bowl","banana","apple",
-                    "sandwich","orange","broccoli","carrot","hot dog","pizza","donut","cake","chair","couch",
-                    "potted plant","bed","dining table","toilet","tv","laptop","mouse","remote","keyboard","cell phone",
-                    "microwave","oven","toaster","sink","refrigerator","book","clock","vase","scissors","teddy bear",
-                    "hair drier","toothbrush"]
-            for output in outputs:
-                for det in output:
-                    scores = det[5:]
-                    cls = int(np.argmax(scores))
-                    conf = float(scores[cls])
-                    if conf < self.conf: continue
-                    label = coco[cls] if cls < len(coco) else str(cls)
-                    if target_classes and label not in target_classes: continue
-                    cx, cy, bw, bh = det[0]*w, det[1]*h, det[2]*w, det[3]*h
-                    out.append({"label": label, "confidence": conf,
-                                "bbox": [(cx-bw/2)/w, (cy-bh/2)/h, bw/w, bh/h]})
-            return out
+        elif self.backend == "onnx":
+            return self._detect_onnx(frame, target_classes)
         return []
 
 

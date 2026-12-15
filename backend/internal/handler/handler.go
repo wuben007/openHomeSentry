@@ -2,7 +2,9 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -534,20 +536,54 @@ func (h *Handler) OnPlay(c *gin.Context) {
 }
 
 func (h *Handler) OnStreamChanged(c *gin.Context) {
+	// ZLM 的 regist 字段在不同版本里既可能是 bool(true/false)，也可能是数字(1/0)。
+	// 用 json.RawMessage 兼容两种，否则绑定失败会静默丢掉状态变更，导致流永远 offline。
 	var req struct {
 		App, Stream, Schema string
-		Regist              bool
+		Regist              json.RawMessage
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(200, gin.H{"code": 0})
 		return
 	}
+	regist := parseRegist(req.Regist)
 	status := "offline"
-	if req.Regist {
+	if regist {
 		status = "online"
 	}
-	h.store.DB.Model(&model.Stream{}).Where("app = ? AND stream_id = ?", req.App, req.Stream).Update("status", status)
+	// 用 Unscoped 才能命中被软删除的流；流重新注册时同时恢复记录，
+	// 保证录像/AI 调度器按 status='online' 能查到它。
+	db := h.store.DB.Unscoped().Model(&model.Stream{}).
+		Where("app = ? AND stream_id = ?", req.App, req.Stream)
+	if regist {
+		db = db.Update("status", status).Update("deleted_at", nil)
+	} else {
+		db = db.Update("status", status)
+	}
+	if db.Error != nil {
+		log.Printf("hook OnStreamChanged: 更新状态失败 app=%s stream=%s: %v", req.App, req.Stream, db.Error)
+	}
 	c.JSON(200, gin.H{"code": 0, "msg": "success"})
+}
+
+// parseRegist 兼容 ZLM hook 中 regist 的 bool 与数字两种表示。
+func parseRegist(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var b bool
+	if json.Unmarshal(raw, &b) == nil {
+		return b
+	}
+	var n int
+	if json.Unmarshal(raw, &n) == nil {
+		return n != 0
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s == "1" || strings.EqualFold(s, "true")
+	}
+	return false
 }
 
 func (h *Handler) OnStreamNoneReader(c *gin.Context) {
