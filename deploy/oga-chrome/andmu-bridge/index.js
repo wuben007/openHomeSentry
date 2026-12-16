@@ -509,7 +509,10 @@ async function closeStalePlayerTabs(keepId) {
 
 // 16kHz 单声道 AAC-LC 的 AudioSpecificConfig：aot=2(LC) srIdx=8(16k) ch=1
 // （tsmux.parseASC 解析 0x14 0x10 -> profile=1, srIndex=8, channels=1）
-const ASC_16K_MONO = Buffer.from([0x14, 0x10]);
+// 16kHz 单声道 AAC-LC 的 AudioSpecificConfig：AOT=2(5bit) | srIdx=8(4bit,16000) | ch=1(4bit)
+// 位串 00010 1000 0001 -> 0x14 0x08。（0x14 0x10 是 16k 双声道，和 ffmpeg -ac 1 的实际帧不匹配，
+// 会让解码器报 channel element not allocated / 采样率乱掉。）
+const ASC_16K_MONO = Buffer.from([0x14, 0x08]);
 const AAC_FRAME_DUR = 1024 / 16000;   // AAC-LC 每帧 1024 采样 @16k = 0.064s
 
 // 为一路流创建常驻 ffmpeg：stdin 收 f32le 16k mono PCM，stdout 出 ADTS AAC。
@@ -532,6 +535,12 @@ function createPcmEncoder(rec) {
   let frames = 0;
   let acc = Buffer.alloc(0);
   let alive = true;
+  // 时基对齐：视频 pts 来自浏览器 performance.now()（页面加载起算的相对秒），
+  // 音频原来用 Node 的 Date.now()/1000（Unix 纪元秒），两条时间轴差十几个数量级。
+  // TSMuxer 按 pts 排序后音频全被排到视频后面，HLSWriter 用 pts 差判断关键帧
+  // 切分也全乱（3s 强制切片 / 单帧碎片），go2rtc 从段首取 SPS 时还常拿到 P 帧。
+  // 这里用浏览器随 PCM 帧送来的页面时钟 ts 与本地墙钟做一次映射，把音频拉回页面时基。
+  let clockShift = null;   // 页面时钟秒 - 本机墙钟秒
 
   ff.stdout.on('data', chunk => {
     acc = Buffer.concat([acc, chunk]);
@@ -548,7 +557,10 @@ function createPcmEncoder(rec) {
       if (flen < 7 || flen > 8192) { acc = acc.subarray(2); continue; }
       if (acc.length < flen) break;   // 半帧，等下次
       const raw = Buffer.from(acc.subarray(7, flen));
-      if (basePts === null) basePts = Date.now() / 1000 - 0.2;  // 补偿编码缓冲延迟
+      if (basePts === null) {
+        // 页面当前时间 ≈ 本机墙钟 + clockShift；减去编码缓冲延迟
+        basePts = Date.now() / 1000 + (clockShift === null ? 0 : clockShift) - 0.2;
+      }
       const pts = basePts + frames * AAC_FRAME_DUR;
       try { rec.writer.pushAudio({ data: raw, pts, dur: AAC_FRAME_DUR, desc: ASC_16K_MONO }); } catch (e) {}
       frames++;
@@ -562,7 +574,12 @@ function createPcmEncoder(rec) {
   ff.on('exit', code => { alive = false; if (code !== 0 && code !== null) rec.audioErr = 'ffmpeg exit=' + code + ' ' + errTail; });
 
   return {
-    write(pcm) { if (alive && ff.stdin.writable) { try { ff.stdin.write(pcm); } catch (e) {} } },
+    write(pcm, pts) {
+      if (clockShift === null && Number.isFinite(pts) && pts > 0 && pts < 1e7) {
+        clockShift = pts - Date.now() / 1000;
+      }
+      if (alive && ff.stdin.writable) { try { ff.stdin.write(pcm); } catch (e) {} }
+    },
     stop() {
       alive = false;
       try { ff.stdin.end(); } catch (e) {}
@@ -578,8 +595,9 @@ function pushItem(rec, it) {
   const buf = Buffer.from(it[1], 'base64');
   const pts = Number(it[2]) || Date.now() / 1000;
   if (it[0] === 2) {
-    // PCM 帧：交给该流的常驻 ffmpeg 编成 AAC（输出在 stdout 回调里入 writer）
-    if (rec.pcmEnc) rec.pcmEnc.write(buf);
+    // PCM 帧：交给该流的常驻 ffmpeg 编成 AAC（输出在 stdout 回调里入 writer）。
+    // 注意这里要把浏览器页面时钟的 ts 一起传进去校准时基，不能用默认的 Date.now()。
+    if (rec.pcmEnc) rec.pcmEnc.write(buf, Number(it[2]));
   } else if (it[0] === 1) {
     // 兼容旧 WebCodecs AAC 帧：desc 是 AudioSpecificConfig
     rec.writer.pushAudio({
