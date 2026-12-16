@@ -15,7 +15,4 @@ deploy/zlm/config.ini
 *.tsbuildinfo
 __pycache__/
 *.pyc
-deploy/oga-chrome/google-chrome-stable.deb
-deploy/oga-chrome/bin/
-deploy/oga-chrome/aac-probe.html
 *.deb
